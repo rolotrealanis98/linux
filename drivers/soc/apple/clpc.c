@@ -1203,6 +1203,15 @@ static void apple_clpc_gpu_floor_count(struct apple_clpc *clpc, bool released)
 }
 
 /*
+ * Whether the GPU driver's input raises the floors; off, GPU work gets only
+ * what the CPU load asks for, as without the link. Read every sample, so the
+ * cost of the GPU floor at idle can be compared in one boot.
+ */
+static bool gpu_floor = true;
+module_param(gpu_floor, bool, 0644);
+MODULE_PARM_DESC(gpu_floor, "Raise the DRAM and fabric floors for reported GPU work (default: on)");
+
+/*
  * The GPU driver's input, where it drives demand instead of the GFX power
  * state: while the driver reports work, every rail at @gpu_busy for the
  * reported busy share when @gpu_busy has a non-zero top DCS state, or at the
@@ -1216,7 +1225,7 @@ static bool apple_clpc_gpu_input_demand(const struct apple_clpc_hw *hw,
 	u64 updated, sequence;
 	unsigned int level = 0, rail;
 
-	if (!gpu || hw->gpu_demand ||
+	if (!gpu || hw->gpu_demand || !READ_ONCE(gpu_floor) ||
 	    !apple_clpc_gpu_active(gpu, &updated, &sequence))
 		return false;
 	if (has_busy)

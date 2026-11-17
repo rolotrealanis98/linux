@@ -4553,6 +4553,7 @@ static int apple_cio_tbt_switch_set(struct typec_thunderbolt_switch_dev *sw,
 		return ret;
 	}
 
+	dev_info(acio->dev, "USB4/Thunderbolt partner gone: removing the domain, router off\n");
 	/* A router that does not sleep keeps the port up until the next change. */
 	return apple_cio_stop(acio, APPLE_CIO_AWAKE_KEEP);
 }
@@ -5481,6 +5482,8 @@ static int apple_cio_probe(struct platform_device *pdev)
 		acio->reboot_notifier.notifier_call = apple_cio_reboot_notify;
 		register_reboot_notifier(&acio->reboot_notifier);
 	}
+	/* No domain exists until then: an empty /sys/bus/thunderbolt is the idle state. */
+	dev_info(dev, "router off until a USB4/Thunderbolt partner is attached\n");
 	return 0;
 }
 

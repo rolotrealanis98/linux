@@ -262,6 +262,32 @@ static inline int dcp_bl_request(struct dcp_backlight_state *state, u32 nits,
 }
 
 /*
+ * Move the ceiling to @maximum: the XDR range above the SDR maximum, up to the
+ * panel's peak, or back.  The level in nits stays where it is unless it lies
+ * above the new ceiling: a target above it becomes the ceiling, and a fade
+ * still above it stops at its target; both jump.  Returns true when a present
+ * has to carry the new level.
+ */
+static inline bool dcp_bl_set_maximum(struct dcp_backlight_state *state,
+				      u32 maximum)
+{
+	if (!state->ready || !maximum || maximum > INT_MAX)
+		return false;
+	state->maximum = maximum;
+	if (state->target > maximum) {
+		state->target = maximum;
+		state->retries = 0;
+		dcp_bl_jump(state);
+		return true;
+	}
+	if (state->level > maximum) {
+		dcp_bl_jump(state);
+		return true;
+	}
+	return false;
+}
+
+/*
  * Move a running fade to @elapsed of @duration, in any one unit.  The level
  * follows a straight line from the level presented when the fade started,
  * and the last step is the target itself.  Returns true while the fade runs.
@@ -509,5 +535,9 @@ bool dcp_backlight_lit(struct apple_dcp *dcp);
 bool dcp_backlight_resend(struct apple_dcp *dcp);
 int dcp_backlight_wake_lit(struct apple_dcp *dcp);
 unsigned int dcp_backlight_retry_delay(struct apple_dcp *dcp);
+int dcp_backlight_set_range(struct apple_dcp *dcp, u32 maximum);
+void dcp_backlight_reset_range(struct apple_dcp *dcp);
+struct attribute_group;
+extern const struct attribute_group dcp_backlight_xdr_group;
 
 #endif /* __APPLE_DCP_BACKLIGHT_H__ */

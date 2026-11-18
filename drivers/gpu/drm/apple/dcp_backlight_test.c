@@ -164,6 +164,51 @@ static void backlight_floor_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 0U);
 	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 10, false, false), 0);
 	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 10U);
+/* The XDR range widens the ceiling and narrows it back. */
+static void backlight_xdr_range_test(struct kunit *test)
+{
+	struct dcp_backlight_state state = {};
+
+	KUNIT_EXPECT_FALSE(test, dcp_bl_set_maximum(&state, 1600));
+	KUNIT_EXPECT_EQ(test, state.maximum, 0U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_init(&state, 600, true, 400, false, 0), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_bl_set_maximum(&state, 0));
+	KUNIT_EXPECT_FALSE(test, dcp_bl_set_maximum(&state, U32_MAX));
+	KUNIT_EXPECT_EQ(test, state.maximum, 600U);
+	/* Widening keeps the level and lets a request above the SDR range in. */
+	KUNIT_EXPECT_FALSE(test, dcp_bl_set_maximum(&state, 1600));
+	KUNIT_EXPECT_EQ(test, state.target, 400U);
+	KUNIT_EXPECT_FALSE(test, state.dirty);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 1600, false, false), 0);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 1600U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_request(&state, 1601, false, false), -ERANGE);
+	/* Narrowing lowers a level above the new ceiling to it, at once. */
+	state.dirty = false;
+	KUNIT_EXPECT_TRUE(test, dcp_bl_set_maximum(&state, 600));
+	KUNIT_EXPECT_EQ(test, state.target, 600U);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 600U);
+	KUNIT_EXPECT_TRUE(test, state.dirty);
+	KUNIT_EXPECT_EQ(test, dcp_bl_request(&state, 601, false, false), -ERANGE);
+	/* A level below the ceiling is left alone. */
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 300, false, false), 0);
+	state.dirty = false;
+	KUNIT_EXPECT_FALSE(test, dcp_bl_set_maximum(&state, 1600));
+	KUNIT_EXPECT_FALSE(test, dcp_bl_set_maximum(&state, 600));
+	KUNIT_EXPECT_EQ(test, state.target, 300U);
+	KUNIT_EXPECT_FALSE(test, state.dirty);
+	/* A fade still above the new ceiling stops at its target. */
+	KUNIT_EXPECT_FALSE(test, dcp_bl_set_maximum(&state, 1600));
+	state.fade = true;
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 1500, false, false), 0);
+	KUNIT_EXPECT_FALSE(test, dcp_bl_fade_step(&state, 100, 100));
+	KUNIT_EXPECT_EQ(test, state.level, 1500U);
+	KUNIT_ASSERT_EQ(test, dcp_bl_request(&state, 200, false, false), 0);
+	KUNIT_EXPECT_TRUE(test, state.fading);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_fade_step(&state, 10, 100));
+	KUNIT_EXPECT_GT(test, state.level, 600U);
+	KUNIT_EXPECT_TRUE(test, dcp_bl_set_maximum(&state, 600));
+	KUNIT_EXPECT_FALSE(test, state.fading);
+	KUNIT_EXPECT_EQ(test, dcp_bl_effective(&state), 200U);
 }
 
 static void backlight_dpms_cycles_test(struct kunit *test)
@@ -939,6 +984,7 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(backlight_takeover_test),
 	KUNIT_CASE(backlight_range_test),
 	KUNIT_CASE(backlight_floor_test),
+	KUNIT_CASE(backlight_xdr_range_test),
 	KUNIT_CASE(backlight_dpms_cycles_test),
 	KUNIT_CASE(backlight_blanked_target_test),
 	KUNIT_CASE(backlight_suspend_test),

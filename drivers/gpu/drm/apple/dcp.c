@@ -8008,6 +8008,8 @@ static int dcp_comp_bind_pipe(struct device *dev, struct device *main, void *dat
 			of_property_read_u32(panel_np, "apple,min-brightness",
 					     &dcp->brightness.minimum);
 		}
+		/* The XDR range widens maximum and narrows it back to this. */
+		dcp->brightness.sdr_maximum = dcp->brightness.maximum;
 
 		dcp_panel_read_dimensions(dcp, panel_np);
 		of_node_put(panel_np);
@@ -8449,10 +8451,14 @@ VISIBLE_IF_KUNIT void dcp_comp_unbind(struct device *dev, struct device *main, v
 		dcp_backlight_stop(dcp);
 		cancel_work_sync(&dcp->bl_register_wq);
 		cancel_work_sync(&dcp->bl_update_wq);
+		/* xdr_max_nits uses the device under this mutex. */
+		mutex_lock(&dcp->bl_register_mutex);
 		if (dcp->brightness.bl_dev) {
 			devm_backlight_device_unregister(dev, dcp->brightness.bl_dev);
 			dcp->brightness.bl_dev = NULL;
 		}
+		dcp_backlight_reset_range(dcp);
+		mutex_unlock(&dcp->bl_register_mutex);
 	}
 
 	if (READ_ONCE(dcp->s2r_fw_down))
@@ -14146,6 +14152,12 @@ static const struct of_device_id of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, of_match);
 
+static const struct attribute_group *dcp_dev_groups[] = {
+	&dcp_peer_probe_group,
+	&dcp_backlight_xdr_group,
+	NULL,
+};
+
 static struct platform_driver apple_platform_driver = {
 	.driver_managed_dma = true,
 	.probe		= dcp_platform_probe,
@@ -14153,7 +14165,7 @@ static struct platform_driver apple_platform_driver = {
 	.shutdown	= dcp_platform_shutdown,
 	.driver	= {
 		.name = "apple-dcp",
-		.dev_groups = dcp_peer_probe_groups,
+		.dev_groups = dcp_dev_groups,
 		.of_match_table	= of_match,
 		.pm = pm_sleep_ptr(&dcp_platform_pm_ops),
 	},

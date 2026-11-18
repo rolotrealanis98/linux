@@ -5371,8 +5371,13 @@ bool iomfb_apply_backlight_h17p(struct apple_dcp *dcp,
 		transaction->backlight_reserved = true;
 	}
 	dcp->edr_present_sdr = present.nits;
+	/*
+	 * The XDR range can narrow between dcp_backlight_prepare() and here
+	 * (dcp_backlight_set_range()); the ceiling never goes below the level.
+	 */
 	iomfb_encode_backlight_h17p(wire, present.nits,
-				    dcp->brightness.maximum, !ret);
+				    max(READ_ONCE(dcp->brightness.maximum), present.nits),
+				    !ret);
 	return true;
 }
 

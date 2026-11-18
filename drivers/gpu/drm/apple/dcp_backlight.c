@@ -15,6 +15,10 @@
 #include <linux/math64.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/kstrtox.h>
+#include <linux/of.h>
+#include <linux/sysfs.h>
 #include "linux/jiffies.h"
 
 #include "connector.h"
@@ -363,6 +367,171 @@ static void dcp_backlight_kick(struct apple_dcp *dcp)
 	if (kick)
 		kick(dcp);
 }
+
+/*
+ * XDR brightness, as BetterDisplay's XDR mode on macOS, which drives the J716s
+ * backlight from 0 to 1600 nits (AppleBuiltInDirectController): widen the
+ * backlight range from the panel's SDR maximum (apple,max-brightness) up to
+ * its peak (ADT LmaxProduct), or narrow it back with @maximum 0.  The
+ * backlight device's max_brightness follows, so the same percentage gives more
+ * nits while the range is wide.  The panel keeps its level, except that
+ * narrowing lowers a level above the SDR maximum to it.  Every present carries
+ * the ceiling, which the firmware's own limits (RTPLCBLNitsCap) still bound.
+ */
+int dcp_backlight_set_range(struct apple_dcp *dcp, u32 maximum)
+{
+	u32 sdr = READ_ONCE(dcp->brightness.sdr_maximum);
+	u32 peak = READ_ONCE(dcp->panel.peak_nits);
+	struct backlight_device *bd;
+	unsigned long flags;
+	bool kick;
+
+	if ((dcp->fw_compat != DCP_FIRMWARE_H17P && dcp->fw_compat != DCP_FIRMWARE_V_27_0) ||
+	    dcp->hw.iomfb_method_profile == DCP_IOMFB_METHODS_H17G || !sdr)
+		return -EOPNOTSUPP;
+	if (!maximum)
+		maximum = sdr;
+	if (maximum < sdr || (maximum > sdr && maximum > peak))
+		return -ERANGE;
+	if (READ_ONCE(dcp->quiescing) || READ_ONCE(dcp->crashed))
+		return -ENODEV;
+
+	/* The unbind unregisters the backlight device under this mutex. */
+	mutex_lock(&dcp->bl_register_mutex);
+	bd = dcp->brightness.bl_dev;
+	if (!bd || !dcp_backlight_active(dcp)) {
+		mutex_unlock(&dcp->bl_register_mutex);
+		return -ENODATA;
+	}
+	/* update_status's lock order: the backlight core's, then the state's. */
+	mutex_lock(&bd->ops_lock);
+	/* Widening: presents may carry the wider ceiling before a level uses it. */
+	if (maximum > dcp->brightness.maximum)
+		WRITE_ONCE(dcp->brightness.maximum, maximum);
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	kick = dcp_bl_set_maximum(&dcp->backlight.state, maximum);
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	bd->props.max_brightness = maximum;
+	if (bd->props.brightness > maximum)
+		bd->props.brightness = maximum;
+	/*
+	 * Narrowing: a present that took its level before the state narrowed
+	 * keeps a ceiling at least that high (iomfb_apply_backlight_h17p()).
+	 */
+	if (maximum < dcp->brightness.maximum)
+		WRITE_ONCE(dcp->brightness.maximum, maximum);
+	mutex_unlock(&bd->ops_lock);
+	sysfs_notify(&bd->dev.kobj, NULL, "max_brightness");
+	sysfs_notify(&bd->dev.kobj, NULL, "brightness");
+	mutex_unlock(&dcp->bl_register_mutex);
+
+	/* Outside the mutex: configure takes it from the present path. */
+	if (kick)
+		dcp_backlight_kick(dcp);
+	return 0;
+}
+
+/*
+ * The backlight device goes away with the component (bl_register_mutex
+ * held): a bind reads the SDR maximum again, so leave the state there too.
+ */
+void dcp_backlight_reset_range(struct apple_dcp *dcp)
+{
+	u32 sdr = dcp->brightness.sdr_maximum;
+	unsigned long flags;
+
+	lockdep_assert_held(&dcp->bl_register_mutex);
+	if (!sdr || !dcp_backlight_active(dcp))
+		return;
+	spin_lock_irqsave(&dcp->backlight.lock, flags);
+	dcp_bl_set_maximum(&dcp->backlight.state, sdr);
+	spin_unlock_irqrestore(&dcp->backlight.lock, flags);
+	WRITE_ONCE(dcp->brightness.maximum, sdr);
+}
+
+/* The DCP device's XDR attributes; the internal panel's processor shows them. */
+static ssize_t xdr_max_nits_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	u32 maximum, sdr;
+
+	if (!dcp)
+		return -ENODEV;
+	maximum = READ_ONCE(dcp->brightness.maximum);
+	sdr = READ_ONCE(dcp->brightness.sdr_maximum);
+	return sysfs_emit(buf, "%u\n", sdr && maximum > sdr ? maximum : 0);
+}
+
+static ssize_t xdr_max_nits_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	u32 nits;
+	int ret;
+
+	if (!dcp)
+		return -ENODEV;
+	ret = kstrtou32(buf, 0, &nits);
+	if (ret)
+		return ret;
+	ret = dcp_backlight_set_range(dcp, nits);
+	return ret ?: count;
+}
+static DEVICE_ATTR_RW(xdr_max_nits);
+
+static ssize_t xdr_peak_nits_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	u32 peak, sdr;
+
+	if (!dcp)
+		return -ENODEV;
+	peak = READ_ONCE(dcp->panel.peak_nits);
+	sdr = READ_ONCE(dcp->brightness.sdr_maximum);
+	return sysfs_emit(buf, "%u\n", sdr && peak > sdr ? peak : 0);
+}
+static DEVICE_ATTR_RO(xdr_peak_nits);
+
+static ssize_t sdr_max_nits_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	if (!dcp)
+		return -ENODEV;
+	return sysfs_emit(buf, "%u\n", READ_ONCE(dcp->brightness.sdr_maximum));
+}
+static DEVICE_ATTR_RO(sdr_max_nits);
+
+static struct attribute *dcp_backlight_xdr_attrs[] = {
+	&dev_attr_xdr_max_nits.attr,
+	&dev_attr_xdr_peak_nits.attr,
+	&dev_attr_sdr_max_nits.attr,
+	NULL,
+};
+
+/* Bind reads the panel later; its node says now whether there is one. */
+static umode_t dcp_backlight_xdr_visible(struct kobject *kobj,
+					 struct attribute *attr, int n)
+{
+	struct device_node *np = kobj_to_dev(kobj)->of_node;
+	struct device_node *panel;
+
+	panel = of_get_compatible_child(np, "apple,panel-mini-led") ?:
+		of_get_compatible_child(np, "apple,panel");
+	if (!panel)
+		return 0;
+	of_node_put(panel);
+	return attr->mode;
+}
+
+const struct attribute_group dcp_backlight_xdr_group = {
+	.attrs = dcp_backlight_xdr_attrs,
+	.is_visible = dcp_backlight_xdr_visible,
+};
 
 static void dcp_backlight_fade_work(struct work_struct *work)
 {

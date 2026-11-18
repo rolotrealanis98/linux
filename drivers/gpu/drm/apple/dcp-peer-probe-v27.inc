@@ -88,7 +88,3 @@ static struct attribute *dcp_peer_probe_attrs[] = {
 static const struct attribute_group dcp_peer_probe_group = {
 	.attrs = dcp_peer_probe_attrs,
 };
-static const struct attribute_group *dcp_peer_probe_groups[] = {
-	&dcp_peer_probe_group,
-	NULL,
-};

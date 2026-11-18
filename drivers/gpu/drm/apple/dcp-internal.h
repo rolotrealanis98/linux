@@ -230,9 +230,12 @@ static inline u32 dcp_boot_panel_height(u32 fb_height, u32 notch,
 
 struct dcp_brightness {
 	struct backlight_device *bl_dev;
+	/* The ceiling presents carry: sdr_maximum, or the XDR range's. */
 	u32 maximum;
 	/* apple,min-brightness: lowest level a request reaches, 0 for none. */
 	u32 minimum;
+	/* The panel's SDR maximum (apple,max-brightness). */
+	u32 sdr_maximum;
 	u32 dac;
 	int nits;
 	int scale;

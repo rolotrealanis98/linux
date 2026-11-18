@@ -361,8 +361,10 @@ static void dcp_external_stamp_submit(struct apple_dcp *dcp, struct dcp_swap_v27
  * the swap already carries a brightness change; @sdr: its SDR white.
  */
 static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap,
-				bool carries, u32 sdr)
+				bool carries, u32 sdr, bool allow)
 {
+	/* @allow false: no new headroom, but a ramp already up comes back down. */
+	bool edr = allow && dcp->output_edr;
 	u32 cur = dcp->edr_hm ?: DCP_EDR_UNITY, target = DCP_EDR_UNITY, cap, next;
 	u32 prev_sdr = dcp->edr_sdr;
 	bool restart = dcp->edr_restart;
@@ -372,17 +374,17 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 
 	dcp->edr_restart = false;
 	WRITE_ONCE(dcp->edr_ramping, false);
-	if ((!dcp->output_edr && !dcp->edr_hm) || !sdr)
+	if ((!edr && !dcp->edr_hm) || !sdr)
 		return;
 	cap = dcp_edr_target(READ_ONCE(dcp->panel.peak_nits), sdr, dcp->panel.edr_ceiling);
-	if (dcp->output_edr)
+	if (edr)
 		target = cap;
-	if (restart && dcp->output_edr) {
+	if (restart && edr) {
 		cur = DCP_EDR_UNITY;
 		prev_sdr = sdr;
 	}
 	dcp->edr_sdr = sdr;
-	if (cur == target && !carries && !restart && dcp->edr_sent == dcp->output_edr)
+	if (cur == target && !carries && !restart && dcp->edr_sent == edr)
 		return;
 
 	/* A ramp that starts, or follows a pause, moves one holdoff's worth. */
@@ -395,7 +397,7 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 	swap->bl_flags[2] = 1;
 	swap->edr_scale = dcp_binary64_ratio(DCP_EDR_UNITY, next);
 	/* macOS sends the headroom on the way down too. */
-	if (dcp->output_edr || next != DCP_EDR_UNITY) {
+	if (edr || next != DCP_EDR_UNITY) {
 		swap->bl_flags[4] = 1;
 		swap->edr_headroom = dcp_binary64_ratio(next, DCP_EDR_UNITY);
 		dcp->edr_sent = true;
@@ -409,7 +411,7 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 		swap->bl_limit = dcp_binary64_ratio(bri * 13, 10);
 	}
 	/* Back at 1.0 without EDR: leave the firmware's values alone again. */
-	dcp->edr_hm = (!dcp->output_edr && next == DCP_EDR_UNITY) ? 0 : next;
+	dcp->edr_hm = (!edr && next == DCP_EDR_UNITY) ? 0 : next;
 	if (next != target) {
 		WRITE_ONCE(dcp->edr_ramping, true);
 		mod_delayed_work(system_dfl_wq, &dcp->iomfb.edr_tick,
@@ -465,7 +467,7 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 			if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request))
 				dcp_edr_prepare_v27(dcp, &dcp->present_v27_a407.swap,
 						    dcp->present_v27_a407.swap.brightness_update,
-						    dcp->edr_present_sdr);
+						    dcp->edr_present_sdr, true);
 			dcp_push(dcp, oob, &dcp_methods[dcpep_swap_submit],
 				 sizeof(struct dcp_swap_submit_req_v27_a407),
 				 sizeof(struct dcp_swap_submit_resp_h17p),
@@ -480,14 +482,17 @@ static void dcp_swap_submit(struct apple_dcp *dcp, bool oob,
 		dcp_external_stamp_submit(dcp, &dcp->present_v27.swap);
 		/*
 		 * A swap with no surface of its own carries no EDR step either.
-		 * The EDR words are not placed for the firmware 27.3 swap yet:
-		 * that build gets the SDR swap it has been tested with.
+		 * The EDR words of the firmware 27.3 swap are untraced: that
+		 * build gets the SDR swap it has been tested with unless
+		 * appledrm.fw27_3_edr asks for them.  Cleared while the
+		 * headroom is up, it still ramps back down to 1.0.
 		 */
+		bool edr_allowed = !iomfb_v27_swap_is_27_3(dcp) || READ_ONCE(fw27_3_edr);
 		if (dcp_has_panel(dcp) && iomfb_present_has_surface_h17p(request) &&
-		    !iomfb_v27_swap_is_27_3(dcp))
+		    (edr_allowed || dcp->edr_hm || dcp->edr_sent))
 			dcp_edr_prepare_v27(dcp, &dcp->present_v27.swap,
 					    dcp->present_v27.swap.brightness_update,
-					    dcp->edr_present_sdr);
+					    dcp->edr_present_sdr, edr_allowed);
 		data = iomfb_v27_swap_wire(dcp, &dcp->present_v27,
 					   &dcp->present_v27_3, &len);
 #else

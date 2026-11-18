@@ -683,6 +683,18 @@ module_param(notify_clients_form, int, 0644);
 MODULE_PARM_DESC(notify_clients_form,
 		 "H17 update_notify_clients_dcp: 0 client numbers (default), 1 client flags, 9 states, 2 client flags, 14 states");
 
+/*
+ * Firmware 27.3 internal panel: send the EDR words (SDR level x headroom, the
+ * 1/headroom scale, the headroom and the brightness limit) in its swaps, as on
+ * 27.2.  They lie in the range of the 27.2 swap that 27.3 moves by 0x60 bytes,
+ * as the brightness words that 27.3 already takes, but no macOS 27.3 swap has
+ * been traced to confirm them.  0 (default): 27.3 gets the SDR swap.
+ */
+bool fw27_3_edr;
+module_param(fw27_3_edr, bool, 0644);
+MODULE_PARM_DESC(fw27_3_edr,
+		 "FW 27.3 internal panel: send EDR (HDR headroom) in swaps (default 0, untraced on 27.3)");
+
 static bool unstable_edid = true;
 module_param(unstable_edid, bool, 0644);
 MODULE_PARM_DESC(unstable_edid, "Enable unstable EDID retrival support");

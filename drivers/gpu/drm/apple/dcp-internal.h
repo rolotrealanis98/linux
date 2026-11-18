@@ -1787,6 +1787,7 @@ s32 dcp_ext_backlight_value(struct apple_dcp *dcp);
 bool dcp_ext_backlight_nits(struct apple_dcp *dcp, u64 *nits);
 bool dcp_has_panel(struct apple_dcp *dcp);
 extern int fw27_panel_boot_mode;
+extern bool fw27_3_edr;
 extern int notify_clients_form;
 
 /*

@@ -4722,6 +4722,9 @@ void tipd_shutdown(struct tps6598x *tps)
 }
 EXPORT_SYMBOL_GPL(tipd_shutdown);
 
+#define TIPD_REMOVE_TRIES	5
+#define TIPD_REMOVE_RETRY_MS	100
+
 void tipd_remove(struct tps6598x *tps)
 {
 	int ret = 0;
@@ -4736,8 +4739,19 @@ void tipd_remove(struct tps6598x *tps)
 	if (tps->contaminant_ops)
 		tps->contaminant_ops->stop(tps);
 
-	if (tps->data->remove)
-		ret = tps->data->remove(tps);
+	/*
+	 * -EBUSY is transient: the shared mux context held by another port's
+	 * transaction, or a PHY in the middle of a transition, which the
+	 * cable update work retries at runtime. Removal runs once, and giving
+	 * up leaves the USB role and the mux as they were, so retry it here.
+	 * ->remove() undoes what it began when it fails, and runs again.
+	 */
+	if (tps->data->remove) {
+		unsigned int tries = TIPD_REMOVE_TRIES;
+
+		while ((ret = tps->data->remove(tps)) == -EBUSY && --tries)
+			msleep(TIPD_REMOVE_RETRY_MS);
+	}
 
 	if (!ret)
 		ret = tps6598x_disconnect(tps, 0);

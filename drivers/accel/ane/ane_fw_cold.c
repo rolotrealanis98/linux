@@ -2603,7 +2603,12 @@ static int ane_fw_prepare(struct ane_fw_backend *b)
 			      IOMMU_READ | IOMMU_WRITE, &b->pool);
 	if (ret)
 		return ret;
-	ret = ane_fw_alloc_at(b, ANE_FW_IPC_DVA, SZ_64K,
+	/*
+	 * The whole window up to the heap: the firmware names its IPC size at
+	 * boot (0xc441 bytes on 27.0 and 27.2, 0x10441 on 27.3 beta 1), and the
+	 * request is checked against this window.
+	 */
+	ret = ane_fw_alloc_at(b, ANE_FW_IPC_DVA, ANE_FW_HEAP_DVA - ANE_FW_IPC_DVA,
 			      IOMMU_READ | IOMMU_WRITE, &b->ipc);
 	if (ret)
 		return ret;
@@ -2624,7 +2629,8 @@ static int ane_fw_boot(struct ane_fw_backend *b)
 {
 	void __iomem *scratch = b->engine + b->soc->scratch;
 	u8 *init = b->pool.cpu + 0x180;
-	u64 table;
+	struct ane_fw_surface ipc;
+	u64 table, ipc_bytes;
 	unsigned int i;
 	int ret;
 
@@ -2640,15 +2646,23 @@ static int ane_fw_boot(struct ane_fw_backend *b)
 	if (ret)
 		return ret;
 	dev_dbg(&b->pdev->dev, "ANE boot: READY\n");
-	if (ane_rd32(b, scratch) != 8 || ane_rd32(b, scratch + 4) != 0xc440 ||
+	/*
+	 * The firmware's requests: 8 channels, its IPC size minus one, the heap
+	 * and the mode. The channel table must fit the IPC it asked for, and
+	 * that must fit the window mapped for it.
+	 */
+	ipc_bytes = (u64)ane_rd32(b, scratch + 4) + 1;
+	if (ane_rd32(b, scratch) != 8 || ipc_bytes < ANE_FW_TABLE_SIZE ||
+	    ipc_bytes > b->ipc.size ||
 	    ane_rd32(b, scratch + 12) != 0xf00000 || ane_rd32(b, scratch + 16))
 		return -EPROTO;
+	dev_info_once(&b->pdev->dev, "H17 ANE: READY; IPC %#llx bytes requested\n", ipc_bytes);
 	put_unaligned_le64(b->ipc.dva, init + 8);
 	put_unaligned_le64(ANE_FW_SPAN, init + 0x10);
 	put_unaligned_le64(0xfc80000, init + 0x18);
 	put_unaligned_le64(b->heap.dva, init + 0x20);
 	put_unaligned_le64(b->heap.size, init + 0x28);
-	put_unaligned_le64(0xc441, init + 0x50);
+	put_unaligned_le64(ipc_bytes, init + 0x50);
 	put_unaligned_le64(b->pool.dva, init + 0x58);
 	put_unaligned_le64(b->pool.size, init + 0x60);
 	put_unaligned_le32(64, init + 0x68);
@@ -2663,8 +2677,11 @@ static int ane_fw_boot(struct ane_fw_backend *b)
 	table = (u64)ane_rd32(b, scratch + 4) << 32 | ane_rd32(b, scratch);
 	if (table != b->ipc.dva)
 		return -EPROTO;
+	/* The transport sees the IPC the firmware asked for, not the whole window. */
+	ipc = b->ipc;
+	ipc.size = ipc_bytes;
 	ret = ane_fw_transport_init(&b->transport, b->soc, &ane_fw_ops, b,
-				    b->ipc, b->pool, 0x4000, table, ANE_FW_TABLE_SIZE);
+				    ipc, b->pool, 0x4000, table, ANE_FW_TABLE_SIZE);
 	if (ret)
 		return ret;
 	ret = ane_fw_transport_arm(&b->transport);

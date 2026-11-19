@@ -462,6 +462,29 @@ const struct ane_fw_platform ane_h17_platform = {
 	.dapf_count = 5
 
 /*
+ * The macOS 27.3 beta 1 (26C5035r, iBoot 20457.60.65) firmware, RTKit
+ * 3514.60.8. Apple moved 0x2c000 bytes from DATA into TEXT: TEXT 0xec000 and
+ * DATA 0x280000, DATA at 0x100_000e_c000 (the J716s ADT ane0 segment-ranges
+ * and a J714s boot, aurora-silicon/linux#1746). Both end at 0x36c000, as on
+ * 27.0 and 27.2. This build asks for a 0x10441 byte IPC area.
+ *
+ * TODO: text_pin is a placeholder that no TEXT can match. Boot a J716s on
+ * this build; the driver logs "H17 ANE: preloaded TEXT sha256 <digest>" and
+ * "layout as expected". Put that digest here (a J714s measured 11557586...
+ * 66dc6066, which a J716s need not share), and the code pin and env sections
+ * once the 26C5035r image or a TEXT dump gives their offsets.
+ */
+static const u8 ane_t6050_text_pin_26c5035[SHA256_DIGEST_SIZE] = { 0 };
+
+static const struct ane_fw_platform ane_t6050_platform_26c5035 = {
+	ANE_T6050_PLATFORM,
+	.build_name = "27.3 26C5035r",
+	.preload_dva = { 0x10000000000, 0x100000ec000 },
+	.preload_size = { 0xec000, 0x280000 },
+	.text_pin = ane_t6050_text_pin_26c5035,
+};
+
+/*
  * The macOS 27.2 (26B123) firmware (h17_ane0_fw_hyperion_j71y, RTKit
  * 3514.41.1): iBoot preloads TEXT 0xbc000 and DATA 0x2b0000, DATA at
  * 0x100_000b_c000, as on T8142. The loader fills ce_env (0x4000 at 0xb4f80)
@@ -496,6 +519,7 @@ static const struct ane_fw_platform ane_t6050_platform_26b123 = {
 	.text_code_pin = ane_t6050_code_26b123,
 	.text_code_pin_alt = ane_t6050_code_26b8125,
 	.text_env = { { 0xb4f80, 0x4000 }, { 0xb8f80, 0x20 } },
+	.next_build = &ane_t6050_platform_26c5035,
 };
 
 /*

@@ -260,34 +260,50 @@ static void ane_t8132_builds_test(struct kunit *test)
 }
 
 /*
- * T6050: the 27.0 and 27.2 builds each admit their own preload layout and
- * not the other's, and each has a code pin over two ordered TEXT sections.
+ * T6050: the 27.0, 27.2 and 27.3 builds each admit their own preload layout
+ * and not the others'. The 27.0 and 27.2 builds have a code pin over two
+ * ordered TEXT sections; 27.3 has a TEXT pin only (a placeholder that no
+ * TEXT matches until it is measured) and the layout the loader reports.
  */
 static void ane_t6050_builds_test(struct kunit *test)
 {
 	const struct ane_fw_platform *b27_0 = &ane_t6050_platform, *b27_2 = b27_0->next_build;
-	const struct ane_fw_platform *builds[] = { b27_0, b27_2 };
+	const struct ane_fw_platform *b27_3;
+	const struct ane_fw_platform *builds[3];
 	u64 phys[] = { 0x100000000, 0x200000000 };
 	unsigned int i, j;
 
 	KUNIT_ASSERT_NOT_NULL(test, b27_2);
-	KUNIT_EXPECT_NULL(test, b27_2->next_build);
+	b27_3 = b27_2->next_build;
+	KUNIT_ASSERT_NOT_NULL(test, b27_3);
+	KUNIT_EXPECT_NULL(test, b27_3->next_build);
+	builds[0] = b27_0;
+	builds[1] = b27_2;
+	builds[2] = b27_3;
 	KUNIT_EXPECT_NOT_NULL(test, b27_0->text_pin);
 	/* 26B8125 (the K boards) shares 26B123's layout, with its own code pin */
 	KUNIT_ASSERT_NOT_NULL(test, b27_2->text_code_pin_alt);
 	KUNIT_EXPECT_NE(test, memcmp(b27_2->text_code_pin, b27_2->text_code_pin_alt, SHA256_DIGEST_SIZE), 0);
 	KUNIT_EXPECT_NULL(test, b27_0->text_code_pin_alt);
+	KUNIT_EXPECT_NOT_NULL(test, b27_3->text_pin);
+	KUNIT_EXPECT_NULL(test, b27_3->text_code_pin);
+	KUNIT_EXPECT_EQ(test, b27_3->preload_size[0], 0xec000ULL);
+	KUNIT_EXPECT_EQ(test, b27_3->preload_size[1], 0x280000ULL);
+	KUNIT_EXPECT_EQ(test, b27_3->preload_dva[1], 0x100000ec000ULL);
 	for (i = 0; i < ARRAY_SIZE(builds); i++) {
 		const struct ane_fw_platform *b = builds[i];
 
 		KUNIT_EXPECT_EQ(test, b->soc, 0x6050U);
 		KUNIT_EXPECT_EQ(test, b->irq_role, ANE_FW_IRQ_CHANNELS);
-		KUNIT_EXPECT_NOT_NULL(test, b->text_code_pin);
 		KUNIT_EXPECT_NOT_NULL(test, b->build_name);
-		KUNIT_EXPECT_LT(test, (u64)b->text_env[0].offset + b->text_env[0].size,
-				(u64)b->text_env[1].offset + 1);
-		KUNIT_EXPECT_LE(test, (u64)b->text_env[1].offset + b->text_env[1].size,
-				b->preload_size[0]);
+		/* Every build's TEXT and DATA end at the same DVA. */
+		KUNIT_EXPECT_EQ(test, b->preload_dva[1] + b->preload_size[1], 0x1000036c000ULL);
+		if (b->text_code_pin) {
+			KUNIT_EXPECT_LT(test, (u64)b->text_env[0].offset + b->text_env[0].size,
+					(u64)b->text_env[1].offset + 1);
+			KUNIT_EXPECT_LE(test, (u64)b->text_env[1].offset + b->text_env[1].size,
+					b->preload_size[0]);
+		}
 		for (j = 0; j < ARRAY_SIZE(builds); j++)
 			KUNIT_EXPECT_EQ(test, ane_fw_preload_ranges_valid(builds[j], phys,
 									  b->preload_size,

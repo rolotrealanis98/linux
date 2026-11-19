@@ -468,20 +468,25 @@ const struct ane_fw_platform ane_h17_platform = {
  * and a J714s boot, aurora-silicon/linux#1746). Both end at 0x36c000, as on
  * 27.0 and 27.2. This build asks for a 0x10441 byte IPC area.
  *
- * TODO: text_pin is a placeholder that no TEXT can match. Boot a J716s on
- * this build; the driver logs "H17 ANE: preloaded TEXT sha256 <digest>" and
- * "layout as expected". Put that digest here (a J714s measured 11557586...
- * 66dc6066, which a J716s need not share), and the code pin and env sections
- * once the 26C5035r image or a TEXT dump gives their offsets.
+ * From the image (h17_ane0_fw_hyperion_j71y.im4p in the 26C5035r Preboot
+ * restore/Firmware/ane): __TEXT is 0xec000 at file offset 0x4000, and the
+ * loader fills ce_env (0x4000 at 0xe5b00) and text_env (0x20 at 0xe9b00).
+ * The code pin is that TEXT with both zeroed, as for 27.2.
  */
-static const u8 ane_t6050_text_pin_26c5035[SHA256_DIGEST_SIZE] = { 0 };
+static const u8 ane_t6050_code_26c5035[] = {
+	0x9d, 0xbc, 0x61, 0xa3, 0xc7, 0x8a, 0x8f, 0xd2,
+	0x58, 0x1b, 0x53, 0x0f, 0x85, 0x24, 0x0b, 0x32,
+	0x7e, 0x11, 0x4c, 0xc1, 0x15, 0x64, 0xf2, 0x29,
+	0xde, 0xbe, 0x47, 0x36, 0xb4, 0x1b, 0x15, 0xbd,
+};
 
 static const struct ane_fw_platform ane_t6050_platform_26c5035 = {
 	ANE_T6050_PLATFORM,
 	.build_name = "27.3 26C5035r",
 	.preload_dva = { 0x10000000000, 0x100000ec000 },
 	.preload_size = { 0xec000, 0x280000 },
-	.text_pin = ane_t6050_text_pin_26c5035,
+	.text_code_pin = ane_t6050_code_26c5035,
+	.text_env = { { 0xe5b00, 0x4000 }, { 0xe9b00, 0x20 } },
 };
 
 /*

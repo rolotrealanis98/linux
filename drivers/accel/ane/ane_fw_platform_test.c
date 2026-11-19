@@ -262,8 +262,7 @@ static void ane_t8132_builds_test(struct kunit *test)
 /*
  * T6050: the 27.0, 27.2 and 27.3 builds each admit their own preload layout
  * and not the others'. The 27.0 and 27.2 builds have a code pin over two
- * ordered TEXT sections; 27.3 has a TEXT pin only (a placeholder that no
- * TEXT matches until it is measured) and the layout the loader reports.
+ * ordered TEXT sections, and so has 27.3 (from the 26C5035r image).
  */
 static void ane_t6050_builds_test(struct kunit *test)
 {
@@ -285,8 +284,9 @@ static void ane_t6050_builds_test(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, b27_2->text_code_pin_alt);
 	KUNIT_EXPECT_NE(test, memcmp(b27_2->text_code_pin, b27_2->text_code_pin_alt, SHA256_DIGEST_SIZE), 0);
 	KUNIT_EXPECT_NULL(test, b27_0->text_code_pin_alt);
-	KUNIT_EXPECT_NOT_NULL(test, b27_3->text_pin);
-	KUNIT_EXPECT_NULL(test, b27_3->text_code_pin);
+	KUNIT_EXPECT_NOT_NULL(test, b27_3->text_code_pin);
+	KUNIT_EXPECT_EQ(test, b27_3->text_env[0].offset, 0xe5b00U);
+	KUNIT_EXPECT_EQ(test, b27_3->text_env[1].offset, 0xe9b00U);
 	KUNIT_EXPECT_EQ(test, b27_3->preload_size[0], 0xec000ULL);
 	KUNIT_EXPECT_EQ(test, b27_3->preload_size[1], 0x280000ULL);
 	KUNIT_EXPECT_EQ(test, b27_3->preload_dva[1], 0x100000ec000ULL);

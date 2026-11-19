@@ -32,6 +32,7 @@
 #include "dcp_backlight.h"
 #include "dcp-announce.h"
 #include "dcp-color.h"
+#include "dcp-edr.h"
 #include "dcp-display-metadata.h"
 #include "dcp-metadata-epoch.h"
 #include "dcp-180hz.h"
@@ -1070,6 +1071,7 @@ struct apple_dcp {
 	bool edr_restart;
 	/* Firmware 27: when the headroom last moved, and short of its target. */
 	ktime_t edr_step;
+	struct dcp_edr_down edr_down;
 	bool edr_ramping;
 	/* SDR white in nits of the present being built (H17P backlight) */
 	u32 edr_present_sdr;

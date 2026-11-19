@@ -913,15 +913,12 @@ static void edr_timed_ramp_test(struct kunit *test)
 {
 	/* macOS's ramp up: x1.0555 per 24 Hz frame, 1.2 to 16 in 2.0 s. */
 	KUNIT_EXPECT_EQ(test, edr_timed_ramp(test, 1200, 16000, 41667, 105450, 105650), 49U);
-	/* Down: x0.9893 per 120 Hz refresh, 16 to 1.2 in 2.0 s. */
-	KUNIT_EXPECT_EQ(test, edr_timed_ramp(test, 16000, 1200, 8333, 98800, 98980), 237U);
 	/* The rate is in time: 1.0 to 16 in about 2.15 s at any cadence. */
 	KUNIT_EXPECT_EQ(test, edr_timed_ramp(test, 1000, 16000, 12000, 101400, 101700), 181U);
 	KUNIT_EXPECT_EQ(test, edr_timed_ramp(test, 1000, 16000, DCP_EDR_HOLDOFF_US,
 					     106600, 106700), 43U);
 	/* No time yet: still one step. */
 	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(1000, 16000, 16000, 60, 60, 0), 1001U);
-	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(16000, 1000, 16000, 60, 60, 0), 15999U);
 	KUNIT_EXPECT_EQ(test, dcp_edr_next_timed(16000, 16000, 16000, 60, 60, 8333), 16000U);
 }
 
@@ -977,6 +974,120 @@ static void backlight_presented_boot_resume_test(struct kunit *test)
 			dcp_bl_presented_actual(&resume, 500));
 }
 
+/*
+ * Frames @frame_us apart (+ @jitter_us on odd ones) down from @from to @to
+ * through dcp_edr_step(); returns the time of the swap that reached @to.
+ * Each value stays between @to and the last one, and never rises.
+ */
+static u64 edr_down_run(struct kunit *test, u32 from, u32 to, u32 frame_us, u32 jitter_us)
+{
+	struct dcp_edr_down down = {};
+	u64 t = 1000000, t0 = t;
+	u32 hm = from;
+	unsigned int n = 0;
+
+	while (hm != to) {
+		u32 next = dcp_edr_step(&down, hm, to, from, 60, 60, frame_us, t);
+
+		KUNIT_ASSERT_LE(test, next, hm);
+		KUNIT_ASSERT_GE(test, next, to);
+		hm = next;
+		if (hm == to)
+			break;
+		t += frame_us + (n++ & 1 ? jitter_us : 0);
+		KUNIT_ASSERT_LT(test, n, 10000U);
+	}
+	return t - t0;
+}
+
+static void edr_down_two_seconds_test(struct kunit *test)
+{
+	/* macOS: 2.0 s whatever the distance, at 60 Hz and at 120 Hz, +/- a frame. */
+	KUNIT_EXPECT_LE(test, abs((s64)edr_down_run(test, 2667, 1000, 16667, 0) - 2000000), 16667);
+	KUNIT_EXPECT_LE(test, abs((s64)edr_down_run(test, 2667, 1000, 8333, 0) - 2000000), 8333);
+	KUNIT_EXPECT_LE(test, abs((s64)edr_down_run(test, 2667, 1200, 16667, 0) - 2000000), 16667);
+	KUNIT_EXPECT_LE(test, abs((s64)edr_down_run(test, 1200, 1000, 8333, 0) - 2000000), 8333);
+	KUNIT_EXPECT_LE(test, abs((s64)edr_down_run(test, 16000, 1000, 8333, 0) - 2000000), 8333);
+	/* Irregular frames: the time is the same. */
+	KUNIT_EXPECT_LE(test, abs((s64)edr_down_run(test, 2667, 1000, 8333, 20000) - 2000000), 28333);
+}
+
+static void edr_down_curve_test(struct kunit *test)
+{
+	struct dcp_edr_down down = {};
+	u32 first = dcp_edr_step(&down, 2667, 1000, 2667, 60, 60, 8333, 5000000);
+
+	/* A ramp starts at its start value, halfway in time is the geometric mean. */
+	KUNIT_EXPECT_EQ(test, first, 2667U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_down_value(2667, 1000, 0), 2667U);
+	KUNIT_EXPECT_LE(test, abs((s64)(dcp_edr_down_value(2667, 1000, 1000000)) - 1633), 2);
+	KUNIT_EXPECT_LE(test, abs((s64)(dcp_edr_down_value(2667, 1000, 500000)) - 2087), 2);
+	KUNIT_EXPECT_EQ(test, dcp_edr_down_value(2667, 1000, 2000000), 1000U);
+	KUNIT_EXPECT_EQ(test, dcp_edr_down_value(2667, 1000, 9000000), 1000U);
+	/* A still frame: one late swap lands on the curve, not a step past it. */
+	KUNIT_EXPECT_LE(test, abs((s64)(dcp_edr_step(&down, 2667, 1000, 2667, 60, 60, 1000000, 6000000)) - 1633), 2);
+	KUNIT_EXPECT_EQ(test, dcp_edr_step(&down, 1633, 1000, 2667, 60, 60, 50000, 8000000), 1000U);
+	KUNIT_EXPECT_FALSE(test, down.active);
+}
+
+static void edr_down_reversal_test(struct kunit *test)
+{
+	struct dcp_edr_down down = {};
+	u64 t = 1000000;
+	u32 hm = 2667, next;
+
+	/* Down for 0.5 s ... */
+	for (int i = 0; i < 31; i++, t += 16667) {
+		next = dcp_edr_step(&down, hm, 1000, 2667, 60, 60, 16667, t);
+		KUNIT_ASSERT_LE(test, next, hm);
+		hm = next;
+	}
+	KUNIT_EXPECT_TRUE(test, down.active);
+	KUNIT_EXPECT_LT(test, hm, 2667U);
+	KUNIT_EXPECT_GT(test, hm, 1000U);
+	/* ... then the target goes back up: rises from here at the up rate, no overshoot. */
+	for (int i = 0; i < 200 && hm != 2667; i++, t += 16667) {
+		next = dcp_edr_step(&down, hm, 2667, 2667, 60, 60, 16667, t);
+		KUNIT_ASSERT_GT(test, next, hm);
+		KUNIT_ASSERT_LE(test, next, 2667U);
+		KUNIT_ASSERT_EQ(test, next, dcp_edr_next_timed(hm, 2667, 2667, 60, 60, 16667));
+		hm = next;
+	}
+	KUNIT_EXPECT_EQ(test, hm, 2667U);
+	KUNIT_EXPECT_FALSE(test, down.active);
+	/* Down again restarts from where it is. */
+	next = dcp_edr_step(&down, hm, 1000, 2667, 60, 60, 16667, t);
+	KUNIT_EXPECT_EQ(test, next, hm);
+	KUNIT_EXPECT_EQ(test, down.from, 2667U);
+	/* A new lower target mid-ramp restarts from the current value, 2.0 s again. */
+	t += 500000;
+	hm = dcp_edr_step(&down, hm, 1000, 2667, 60, 60, 500000, t);
+	KUNIT_EXPECT_LT(test, hm, 2667U);
+	next = dcp_edr_step(&down, hm, 1200, 2667, 60, 60, 16667, t + 16667);
+	KUNIT_EXPECT_EQ(test, down.from, hm);
+	KUNIT_EXPECT_EQ(test, next, hm);
+	KUNIT_EXPECT_EQ(test, dcp_edr_step(&down, hm, 1200, 2667, 60, 60, 16667, t + 16667 + 2000000),
+			1200U);
+}
+
+static void edr_down_up_unchanged_test(struct kunit *test)
+{
+	struct dcp_edr_down down = {};
+
+	/* The way up through dcp_edr_step() is dcp_edr_next_timed()'s, step for step. */
+	for (u32 hm = 1000; hm < 2667;) {
+		u32 next = dcp_edr_step(&down, hm, 2667, 2667, 60, 60, 16667, 0);
+
+		KUNIT_ASSERT_EQ(test, next, dcp_edr_next_timed(hm, 2667, 2667, 60, 60, 16667));
+		KUNIT_ASSERT_GT(test, next, hm);
+		hm = next;
+	}
+	/* 1.0 to 2.667 at 1.2951 /s: 94 swaps of 8.3 ms, 0.76 s. */
+	KUNIT_EXPECT_EQ(test, edr_timed_ramp(test, 1000, 2667, 8333, 100000, 101100), 94U);
+	/* Above what the peak leaves: at once. */
+	KUNIT_EXPECT_EQ(test, dcp_edr_step(&down, 2667, 1000, 2000, 60, 60, 8333, 0), 2000U);
+}
+
 static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(backlight_presented_boot_resume_test),
 	KUNIT_CASE(backlight_reports_keep_target_test),
@@ -1008,6 +1119,10 @@ static struct kunit_case backlight_cases[] = {
 	KUNIT_CASE(edr_start_ramp_test),
 	KUNIT_CASE(edr_timed_ramp_test),
 	KUNIT_CASE(edr_timed_limits_test),
+	KUNIT_CASE(edr_down_two_seconds_test),
+	KUNIT_CASE(edr_down_curve_test),
+	KUNIT_CASE(edr_down_reversal_test),
+	KUNIT_CASE(edr_down_up_unchanged_test),
 	{}
 };
 

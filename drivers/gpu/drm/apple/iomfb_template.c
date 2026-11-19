@@ -380,6 +380,7 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 	if (edr)
 		target = cap;
 	if (restart && edr) {
+		dcp->edr_down.active = false;
 		cur = DCP_EDR_UNITY;
 		prev_sdr = sdr;
 	}
@@ -389,7 +390,8 @@ static void dcp_edr_prepare_v27(struct apple_dcp *dcp, struct dcp_swap_v27 *swap
 
 	/* A ramp that starts, or follows a pause, moves one holdoff's worth. */
 	us = clamp_t(s64, ktime_us_delta(now, dcp->edr_step), 0, DCP_EDR_HOLDOFF_US);
-	next = dcp_edr_next_timed(cur, target, cap, prev_sdr, sdr, us);
+	next = dcp_edr_step(&dcp->edr_down, cur, target, cap, prev_sdr, sdr, us,
+			    ktime_to_us(now));
 	dcp->edr_step = now;
 	bri = (u64)sdr * next / DCP_EDR_UNITY;
 	swap->brightness_update = 1;

@@ -90,9 +90,10 @@ static inline u64 dcp_edr_ramp_factor(u32 us)
 
 /*
  * The firmware 27 panel's headroom @us after the swap that gave it @cur:
- * dcp_edr_next() with the ramp in time, up or down, rather than per swap.
- * @cap is the headroom the panel's peak leaves at @sdr; above it the
- * headroom drops at once.  Each call moves the headroom by at least 0.001.
+ * dcp_edr_next() with the ramp in time rather than per swap.  This is the
+ * way up only; the way down is dcp_edr_step()'s.  @cap is the headroom the
+ * panel's peak leaves at @sdr; above it the headroom drops at once.  Each
+ * call moves the headroom up by at least 0.001.
  */
 static inline u32 dcp_edr_next_timed(u32 cur, u32 target, u32 cap, u32 prev_sdr,
 				     u32 sdr, u32 us)
@@ -105,9 +106,115 @@ static inline u32 dcp_edr_next_timed(u32 cur, u32 target, u32 cap, u32 prev_sdr,
 		return min_t(u64, div_u64((u64)cur * prev_sdr + sdr / 2, sdr), target);
 	if (target > cur)
 		return clamp_t(u64, mul_u64_u64_shr(cur, f, 32), cur + 1, target);
-	if (target < cur)
-		return clamp_t(u64, div64_u64((u64)cur << 32, f), target, cur - 1);
 	return cur;
+}
+
+/*
+ * The way down, from a macOS 27 corebrightnessd trace: whatever the
+ * distance (2.667 to 1.2, 2.667 to 1.0, 1.2 to 1.0) the headroom takes
+ * exactly 2.0 s, and it falls by a constant factor per unit of time (the
+ * way down in the DCP trace is geometric), so the curve is the exponential
+ * interpolation from the value the ramp started at.  It is a function of the
+ * time since the ramp started, not a sum of steps: the cadence of the swaps
+ * does not matter, and a still frame, a late one or an early one land on
+ * the same curve.
+ */
+#define DCP_EDR_DOWN_US		2000000U
+
+struct dcp_edr_down {
+	bool active;
+	u32 from;	/* x1000, where the ramp started */
+	u32 to;		/* x1000, the target it runs to */
+	u64 t0_us;	/* when it started */
+};
+
+/* 2^(2^-j) in 32.32, for j = 1..24 */
+static const u64 dcp_edr_exp2_tab[24] = {
+	6074001000ULL, 5107605667ULL, 4683695048ULL, 4485121744ULL,
+	4389014833ULL, 4341736423ULL, 4318288544ULL, 4306612134ULL,
+	4300785774ULL, 4297875550ULL, 4296421177ULL, 4295694175ULL,
+	4295330720ULL, 4295149004ULL, 4295058149ULL, 4295012722ULL,
+	4294990009ULL, 4294978653ULL, 4294972974ULL, 4294970135ULL,
+	4294968716ULL, 4294968006ULL, 4294967651ULL, 4294967473ULL,
+};
+
+/* log2(@num / @den) in 32.32, for @num >= @den > 0. */
+static inline u64 dcp_edr_log2_q32(u32 num, u32 den)
+{
+	u64 y = div_u64((u64)num << 32, den);
+	u64 n = 0, frac = 0;
+
+	while (y >= 2ULL << 32) {
+		y >>= 1;
+		n++;
+	}
+	for (unsigned int i = 0; i < 28; i++) {
+		y = mul_u64_u64_shr(y, y, 32);
+		frac <<= 1;
+		if (y >= 2ULL << 32) {
+			y >>= 1;
+			frac |= 1;
+		}
+	}
+	return n << 32 | frac << 4;
+}
+
+/* @to x 2^(@e / 2^32), up to U32_MAX, rounded up to a whole unit. */
+static inline u32 dcp_edr_scale_exp2(u32 to, u64 e)
+{
+	u64 r = 1ULL << 32;
+
+	for (unsigned int j = 1; j <= 24; j++)
+		if (e & (1ULL << (32 - j)))
+			r = mul_u64_u64_shr(r, dcp_edr_exp2_tab[j - 1], 32);
+	if ((e >> 32) >= 32)
+		return U32_MAX;
+	/* rounded up: the ramp is above @to until it is done */
+	return min_t(u64, ((mul_u64_u64_shr(to, r, 28) + 15) >> 4) << (e >> 32), U32_MAX);
+}
+
+/*
+ * The headroom @elapsed_us into a down ramp from @from to @to: @from at
+ * the start, @to at DCP_EDR_DOWN_US and after, (to / from)^(elapsed / 2 s)
+ * in between.  Never below @to or above @from.
+ */
+static inline u32 dcp_edr_down_value(u32 from, u32 to, u64 elapsed_us)
+{
+	u64 left;
+
+	if (from <= to || elapsed_us >= DCP_EDR_DOWN_US)
+		return to;
+	left = DCP_EDR_DOWN_US - elapsed_us;
+	return clamp(dcp_edr_scale_exp2(to, div_u64(dcp_edr_log2_q32(from, to) * left,
+						    DCP_EDR_DOWN_US)), to, from);
+}
+
+/*
+ * The headroom for the next swap at @now_us: dcp_edr_next_timed() with the
+ * way down taken from @down.  A target below @cur starts a ramp from @cur;
+ * the same target on the next swap continues it; a different lower target
+ * restarts it from where the headroom is now; a target at or above @cur
+ * ends it.  @us is the time since the last swap, for the way up.
+ */
+static inline u32 dcp_edr_step(struct dcp_edr_down *down, u32 cur, u32 target,
+			       u32 cap, u32 prev_sdr, u32 sdr, u32 us, u64 now_us)
+{
+	u32 next;
+
+	if (cur > cap || target >= cur) {
+		down->active = false;
+		return dcp_edr_next_timed(cur, target, cap, prev_sdr, sdr, us);
+	}
+	if (!down->active || down->to != target || down->from < cur) {
+		down->active = true;
+		down->from = cur;
+		down->to = target;
+		down->t0_us = now_us;
+	}
+	next = min(dcp_edr_down_value(down->from, target, now_us - down->t0_us), cur);
+	if (next <= target)
+		down->active = false;
+	return next;
 }
 
 /* The binary64 nearest @num / @den, for small positive integers. */

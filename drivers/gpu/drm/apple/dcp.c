@@ -5673,6 +5673,7 @@ static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 		iomfb_poweroff_v26_6_desktop(dcp);
 		if (dcp->edr_hm)
 			dcp->edr_restart = true;
+		dcp->edr_down.active = false;
 		break;
 	case DCP_FIRMWARE_V_26_6:
 		iomfb_v26_6_poweroff(dcp);
@@ -5689,6 +5690,7 @@ static void _dcp_poweroff(struct apple_dcp *dcp, bool pipe_unplugged)
 			iomfb_poweroff_v27(dcp);
 		if (dcp->edr_hm)
 			dcp->edr_restart = true;
+		dcp->edr_down.active = false;
 		WRITE_ONCE(dcp->edr_ramping, false);
 		cancel_delayed_work(&dcp->iomfb.edr_tick);
 		break;

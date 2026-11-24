@@ -37,7 +37,10 @@ int apple_pcie_tunnel_cio_finish(struct device *dev);
  * endpoint's suspend, when nothing below the port is to wake the system from this sleep:
  * request a warm-reset replay after link shutdown, before the sleep; or, when the endpoint
  * keeps its firmware alive across this sleep, skip the wake warm reset. When the host's last
- * bring-up of the port had its link up, or 0.
+ * bring-up of the port had its link up, or 0. At run time, on a port Linux powers (pwren-gpios)
+ * that no firmware sleep uses: whether the endpoint can be power cycled, and the endpoint
+ * power cycled back to its ROM with the link trained again. No function may exist below the
+ * port for that.
  */
 #if IS_REACHABLE(CONFIG_PCIE_APPLE)
 bool apple_pcie_t6050_warm_reset_done(struct pci_dev *bridge);
@@ -46,6 +49,8 @@ bool apple_pcie_t6050_can_recycle(struct pci_dev *bridge);
 bool apple_pcie_t6050_recycle_lock(struct pci_dev *bridge);
 void apple_pcie_t6050_recycle_unlock(struct pci_dev *bridge);
 int apple_pcie_t6050_port_recycle(struct pci_dev *bridge);
+bool apple_pcie_t6050_can_power_cycle(struct pci_dev *bridge);
+int apple_pcie_t6050_port_power_cycle(struct pci_dev *bridge);
 void apple_pcie_t6050_sleep_reset(struct pci_dev *bridge);
 void apple_pcie_t6050_sleep_keep_alive(struct pci_dev *bridge);
 #else
@@ -74,6 +79,16 @@ static inline void apple_pcie_t6050_recycle_unlock(struct pci_dev *bridge)
 }
 
 static inline int apple_pcie_t6050_port_recycle(struct pci_dev *bridge)
+{
+	return -ENODEV;
+}
+
+static inline bool apple_pcie_t6050_can_power_cycle(struct pci_dev *bridge)
+{
+	return false;
+}
+
+static inline int apple_pcie_t6050_port_power_cycle(struct pci_dev *bridge)
 {
 	return -ENODEV;
 }

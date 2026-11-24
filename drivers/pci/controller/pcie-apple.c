@@ -786,6 +786,7 @@ struct apple_pcie_port {
 	unsigned long		adopted_slots;	/* adopt_link: RID2SID slots routed (slot == SID) */
 	struct gpio_desc	*pwren;		/* adopt_link: endpoint power, if Linux trained */
 	bool			powered;	/* cold train: pwren raised, port not parked yet */
+	bool			held_down;	/* a run-time power cycle failed: parked */
 	struct device		*cold_dart;	/* a parked port's DART: gated while the port is parked */
 	struct pci_saved_state	*cold_rp_state;	/* a parked port's root port, as it was before the park */
 	/* t8132_sleep: what a deep sleep takes from the port, and what sets it up again */
@@ -2835,6 +2836,13 @@ static void apple_pcie_dart_available(struct apple_pcie_port *port)
 	of_node_put(iommu.np);
 }
 
+/*
+ * An endpoint Linux powers (pwren-gpios) is held off for 250 ms before it is powered, which is
+ * what m1n1 measured for a warm N1, and given 150 ms after power-on before the port is set up.
+ */
+#define APPLE_PCIE_T6050_PWREN_OFF_MS	250
+#define APPLE_PCIE_T6050_PWREN_ON_MS	150
+
 static int apple_pcie_t6050_cold_train(struct apple_pcie_port *port)
 {
 	struct apple_pcie *pcie = port->pcie;
@@ -2903,13 +2911,13 @@ static int apple_pcie_t6050_cold_train(struct apple_pcie_port *port)
 		return ret;
 
 	/* The endpoint held, then powered: the boot loader leaves it off */
-	msleep(250);
+	msleep(APPLE_PCIE_T6050_PWREN_OFF_MS);
 	/* From here the endpoint may be on, and a failure has to park the port */
 	port->powered = true;
 	ret = gpiod_set_value_cansleep(pwren, 1);
 	if (ret)
 		return ret;
-	msleep(150);
+	msleep(APPLE_PCIE_T6050_PWREN_ON_MS);
 
 	ret = apple_pcie_t6050_port_enable(port) ?:
 	      apple_pcie_t6050_port_configure(port) ?:
@@ -4417,6 +4425,9 @@ static void __iomem *apple_pcie_map_bus(struct pci_bus *bus,
 					return NULL;
 				/* Parked, and a sleep took its registers: nothing there to read or restore */
 				if (READ_ONCE(pcie->t6050_cold_lost) & BIT(port->idx))
+					return NULL;
+				/* Held down by a failed power cycle: not clocked */
+				if (READ_ONCE(port->held_down))
 					return NULL;
 				return pci_ecam_map_bus(bus, devfn, where);
 			}
@@ -6001,7 +6012,8 @@ static void apple_pcie_t6050_park_cold(struct apple_pcie *pcie)
 	list_for_each_entry(port, &pcie->ports, entry) {
 		bool link_up;
 
-		if (port == pcie->t6050_port || !port->pwren || (pcie->t6050_parked & BIT(port->idx)))
+		if (port == pcie->t6050_port || !port->pwren ||
+		    (pcie->t6050_parked & BIT(port->idx)) || READ_ONCE(port->held_down))
 			continue;
 		if (!port->cold_dart)
 			port->cold_dart = apple_pcie_t6050_cold_dart(port);
@@ -6071,7 +6083,7 @@ static int apple_pcie_t6050_cold_up(struct apple_pcie_port *port, u32 *status)
 	 * abandoned): the setup is then not started, and the caller parks the port again.
 	 */
 	mutex_unlock(&pcie->lock);
-	msleep(150);
+	msleep(APPLE_PCIE_T6050_PWREN_ON_MS);
 	mutex_lock(&pcie->lock);
 	if (READ_ONCE(pcie->t6050_down) || pcie->t6050_lost ||
 	    !(readl(pcie->base + CORE_RC_CTL) & CORE_RC_CTL_RUN) ||
@@ -6556,15 +6568,20 @@ lost:
 
 static struct platform_driver apple_pcie_driver;
 
-static struct apple_pcie *apple_pcie_t6050_from_bridge(struct pci_dev *bridge)
+static struct apple_pcie *apple_pcie_t6050_host(struct pci_dev *bridge)
 {
 	struct pci_host_bridge *host = bridge ? pci_find_host_bridge(bridge->bus) : NULL;
-	struct apple_pcie *pcie;
 
 	if (!host || !host->dev.parent || host->dev.parent->driver != &apple_pcie_driver.driver)
 		return NULL;
-	pcie = pci_host_bridge_priv(host);
-	return pcie->t6050_port ? pcie : NULL;
+	return pci_host_bridge_priv(host);
+}
+
+static struct apple_pcie *apple_pcie_t6050_from_bridge(struct pci_dev *bridge)
+{
+	struct apple_pcie *pcie = apple_pcie_t6050_host(bridge);
+
+	return pcie && pcie->t6050_port ? pcie : NULL;
 }
 
 /* For the endpoint's driver: the host has reset the endpoint at this wake, before the link. */
@@ -6746,6 +6763,150 @@ int apple_pcie_t6050_port_recycle(struct pci_dev *bridge)
 	return warm_done ? 0 : -EIO;
 }
 EXPORT_SYMBOL_GPL(apple_pcie_t6050_port_recycle);
+
+/*
+ * The root port of @bridge when its endpoint can be power cycled by this host: a port Linux
+ * trains and powers (pwren-gpios), which is not the port a firmware sleep takes down and up
+ * (that one has its warm reset, apple_pcie_t6050_port_recycle()), and is not parked or lost
+ * for a sleep. The host in @pciep.
+ */
+static struct apple_pcie_port *apple_pcie_t6050_power_port(struct pci_dev *bridge,
+							   struct apple_pcie **pciep)
+{
+	struct apple_pcie *pcie = apple_pcie_t6050_host(bridge);
+	struct apple_pcie_port *port = NULL, *p;
+
+	if (!pcie || !pci_is_root_bus(bridge->bus) || !pcie->hw->adopt_link)
+		return ERR_PTR(-ENODEV);
+	list_for_each_entry(p, &pcie->ports, entry)
+		if (p->idx == PCI_SLOT(bridge->devfn))
+			port = p;
+	if (!port || !port->perst || !port->intr2axi || !port->pwren)
+		return ERR_PTR(-EOPNOTSUPP);
+	if (port == pcie->t6050_port || READ_ONCE(pcie->t6050_down) || pcie->t6050_lost ||
+	    ((pcie->t6050_parked | READ_ONCE(pcie->t6050_cold_lost)) & BIT(port->idx)) ||
+	    READ_ONCE(port->held_down))
+		return ERR_PTR(-EBUSY);
+	*pciep = pcie;
+	return port;
+}
+
+/*
+ * For the endpoint's driver: whether the host can power cycle the endpoint below @bridge, the
+ * way a restart's cold bring-up gives it a clean start (apple_pcie_t6050_port_power_cycle()).
+ */
+bool apple_pcie_t6050_can_power_cycle(struct pci_dev *bridge)
+{
+	struct apple_pcie *pcie;
+
+	return !IS_ERR(apple_pcie_t6050_power_port(bridge, &pcie));
+}
+EXPORT_SYMBOL_GPL(apple_pcie_t6050_can_power_cycle);
+
+/*
+ * For the endpoint's driver, at run time: the endpoint of a port Linux powers and trains (the
+ * J716s N1, whose port the boot loader leaves down) back in its ROM personality, as at every
+ * boot of that board. Such a port is not the one a firmware sleep takes down, so the warm reset
+ * apple_pcie_t6050_port_recycle() gives is not there for it. A restart does not reset the
+ * endpoint; only its power off for APPLE_PCIE_T6050_PWREN_OFF_MS does, and that is what
+ * apple_pcie_t6050_cold_train() gives it at probe time. Here: the link to L2 if it is up,
+ * PERST# asserted, the lane clock request off and the port stopped, as a park leaves it (best
+ * effort, as there: an endpoint whose firmware stopped may not answer PME_Turn_Off), the
+ * endpoint's power off, then the cold bring-up: power on, the port's reset table and enable,
+ * the root complex setup, the routes and the MSI map as they were, the lane clocks, PERST#
+ * released and the link. The root port's config space is saved before and restored after, as
+ * around a root-port reset.
+ *
+ * The port's DART is not touched: as during apple_pcie_t6050_reset_root_port() (every boot),
+ * nothing may use it while the port is stopped, which holds because no function may exist
+ * below the port (the caller removed them). A port that does not come back is parked, its
+ * endpoint off, its config space unread until a restart. 0: the link is up again.
+ */
+int apple_pcie_t6050_port_power_cycle(struct pci_dev *bridge)
+{
+	struct apple_pcie_port *port;
+	u32 routes[BITS_PER_LONG], status = 0;
+	ktime_t start = ktime_get();
+	struct apple_pcie *pcie;
+	bool link_up, stopped;
+	int ret, slot;
+
+	port = apple_pcie_t6050_power_port(bridge, &pcie);
+	if (IS_ERR(port))
+		return PTR_ERR(port);
+	if (!bridge->subordinate || !list_empty(&bridge->subordinate->devices))
+		return -EBUSY;
+	ret = pci_save_state(bridge);
+	if (ret)
+		return ret;
+
+	mutex_lock(&pcie->lock);
+	for_each_set_bit(slot, &port->adopted_slots, BITS_PER_LONG)
+		routes[slot] = apple_pcie_port_readl(port, port_rid2sid_offset(port, slot));
+	link_up = apple_pcie_port_readl(port, PORT_LINKSTS) & PORT_LINKSTS_UP;
+	/* Bridge decoding off while the link is down; the restore below gives it back */
+	pci_write_config_word(bridge, PCI_COMMAND, 0);
+	if (link_up && apple_pcie_t6050_port_l2(port))
+		dev_dbg(pcie->dev, "port %d: no L2 before the power cycle\n", port->idx);
+	WRITE_ONCE(port->link_failed, true);
+	apple_pcie_t6050_perst(port, true);
+	writel(readl(port->phy) & ~PHY_LANE_CFG_REFCLKCGEN_B31, port->phy);
+	ret = apple_pcie_t6050_port_disable(port);
+	stopped = !ret;
+	if (ret)
+		dev_dbg(pcie->dev, "port %d: stop before the power cycle: %d\n", port->idx, ret);
+	ret = gpiod_set_value_cansleep(port->pwren, 0);
+	if (ret)
+		goto park;
+	port->powered = false;
+	msleep(APPLE_PCIE_T6050_PWREN_OFF_MS);
+	/* Once more, endpoint off and link down: the enable needs a stopped port */
+	if (!stopped) {
+		ret = apple_pcie_t6050_port_disable(port);
+		if (ret)
+			dev_dbg(pcie->dev, "port %d: stop, endpoint off: %d\n", port->idx, ret);
+	}
+
+	if (!(readl(pcie->base + CORE_RC_CTL) & CORE_RC_CTL_RUN) ||
+	    !(readl(pcie->base + CORE_RC_STAT) & CORE_RC_STAT_READY)) {
+		ret = -ENOLINK;
+		goto park;
+	}
+	/* From here the endpoint may be on, and a failure has to park the port */
+	port->powered = true;
+	ret = gpiod_set_value_cansleep(port->pwren, 1);
+	if (ret)
+		goto park;
+	msleep(APPLE_PCIE_T6050_PWREN_ON_MS);
+	ret = apple_pcie_t6050_port_enable(port) ?:
+	      apple_pcie_t6050_port_configure(port) ?:
+	      apple_pcie_t6050_port_routes(port, routes) ?:
+	      apple_pcie_t6050_port_train(port);
+	status = apple_pcie_port_readl(port, PORT_LINKSTS);
+	if (ret)
+		goto park;
+	/* Link interrupts stay masked after the reset table: the link is checked on access */
+	apple_pcie_port_writel(port, ~0, PORT_INTSTAT);
+	WRITE_ONCE(port->link_failed, false);
+	mutex_unlock(&pcie->lock);
+	pci_restore_state(bridge);
+	dev_info(pcie->dev, "port %d: endpoint power-cycled, link up again in %lld ms, status %#x\n",
+		 port->idx, ktime_ms_delta(ktime_get(), start), status);
+	return 0;
+
+park:
+	/*
+	 * Held as a shutdown leaves it: endpoint off, PERST# asserted, nothing below read, its root
+	 * port's config space not read either, and left out of the s2idle link checks.
+	 */
+	apple_pcie_t6050_port_park(port, false);
+	WRITE_ONCE(port->held_down, true);
+	mutex_unlock(&pcie->lock);
+	dev_err(pcie->dev, "port %d: endpoint power cycle failed: %d, status %#x; the port stays down until a restart\n",
+		port->idx, ret, status);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pcie_t6050_port_power_cycle);
 
 /*
  * An adopting host must keep the bootloader's bus numbers: the handed-over
@@ -7685,6 +7846,9 @@ static void apple_pcie_shutdown(struct platform_device *pdev)
 		/* Parked for a sleep and not brought back: held already, and may not answer */
 		if (pcie->t6050_parked & BIT(port->idx))
 			continue;
+		/* Held down after a failed power cycle: its registers are not clocked */
+		if (READ_ONCE(port->held_down))
+			continue;
 		rp = pci_get_domain_bus_and_slot(pci_domain_nr(bridge->bus), 0,
 						 PCI_DEVFN(port->idx, 0));
 		if (!rp)
@@ -7937,6 +8101,15 @@ static int apple_pcie_check_d0(struct pci_dev *pdev, void *data)
 	    apple_pcie_adopted_link_trained_by(pcie, pdev, false))
 		return 0;
 
+	/* The root port of a port held down after a failed power cycle: nothing to keep */
+	if (pci_is_root_bus(pdev->bus)) {
+		struct apple_pcie_port *port;
+
+		list_for_each_entry(port, &pcie->ports, entry)
+			if (port->idx == PCI_SLOT(pdev->devfn) && READ_ONCE(port->held_down))
+				return 0;
+	}
+
 	if (pci_read_config_word(pdev, PCI_VENDOR_ID, &value) ||
 	    value != pdev->vendor) {
 		*error = -ENODEV;
@@ -7969,6 +8142,9 @@ static int apple_pcie_adopted_links_ready(struct apple_pcie *pcie)
 	list_for_each_entry(port, &pcie->ports, entry) {
 		/* Parked for this sleep: held down on purpose, and may not answer */
 		if (pcie->t6050_parked & BIT(port->idx))
+			continue;
+		/* Its endpoint is off since a failed power cycle: no link to keep */
+		if (READ_ONCE(port->held_down))
 			continue;
 		if (READ_ONCE(port->link_failed) ||
 		    !(apple_pcie_port_readl(port, PORT_STATUS) & PORT_STATUS_READY) ||

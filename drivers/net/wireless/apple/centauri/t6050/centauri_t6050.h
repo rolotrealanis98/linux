@@ -59,7 +59,10 @@ struct centauri_t6050 {
 	bool boot_attempted;
 	bool boot_hw_failed;
 	bool link_ready;
+	/* The root port describes the N1's warm reset */
 	bool warm_reset;
+	/* The host powers the N1's port and can power it off and on again */
+	bool power_cycle;
 	/* Torn down for a sleep; Function 2 stays bound until the N1 is enumerated again */
 	bool firmware_sleep;
 	/* Kept alive across a firmware sleep via ACIPC host-sleep */
@@ -87,6 +90,12 @@ struct pci_dev *centauri_t6050_ipc_alpha_dev(struct centauri_t6050 *c);
 int centauri_t6050_ipc_control_sleep(struct centauri_t6050 *c, bool asleep);
 bool centauri_t6050_stop_dma(struct pci_dev *pdev);
 void centauri_t6050_fault_report(struct centauri_t6050 *c, const char *why);
+
+/* Whether a stopped N1 can be restarted: a warm reset, or its power off and on */
+static inline bool centauri_t6050_can_restart(const struct centauri_t6050 *c)
+{
+	return c->warm_reset || c->power_cycle;
+}
 
 #if IS_ENABLED(CONFIG_APPLE_CENTAURI_T6050_WIFI)
 irqreturn_t centauri_t6050_alpha_irq(int irq, void *data);

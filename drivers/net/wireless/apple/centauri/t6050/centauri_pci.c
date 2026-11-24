@@ -335,12 +335,12 @@ static int centauri_t6050_rom_boot(struct centauri_t6050 *c)
 	if (stage != 0) {
 		/*
 		 * Past the ROM: an earlier binding's firmware (a module reload)
-		 * still runs. Only a warm reset gets the ROM back, so hand this to
-		 * the fault recovery as a failed boot.
+		 * still runs. Only a warm reset or the N1's power cycle gets the ROM
+		 * back, so hand this to the fault recovery as a failed boot.
 		 */
-		if (!c->warm_reset)
+		if (!centauri_t6050_can_restart(c))
 			return -EBUSY;
-		dev_info(dev, "N1 not in its ROM (stage %#x); warm reset\n", stage);
+		dev_info(dev, "N1 not in its ROM (stage %#x); restarting it\n", stage);
 		c->boot_hw_failed = true;
 		return -EIO;
 	}
@@ -591,6 +591,7 @@ static int centauri_t6050_probe(struct pci_dev *pdev, const struct pci_device_id
 	c->pdev = pdev;
 	c->link_ready = true;
 	c->warm_reset = centauri_t6050_warm_reset_described(pdev->bus->self);
+	c->power_cycle = apple_pcie_t6050_can_power_cycle(pdev->bus->self);
 	mutex_init(&c->boot_lock);
 	INIT_DELAYED_WORK(&c->boot_work, centauri_t6050_boot_worker);
 	c->boot_phase = CEN_BOOT_ROM;
@@ -1033,7 +1034,7 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	ktime_t begin, start, up_at;
 	unsigned int sleep_flags;
 	u16 lnksta = 0, first = 0;
-	bool force_recycle, need_recycle, smc_locked = false, exiting;
+	bool force_recycle, need_recycle, smc_locked = false, power_cycle = false, exiting;
 	int i, ret;
 
 	sleep_flags = lock_system_sleep();
@@ -1062,7 +1063,12 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	need_recycle = force_recycle || !apple_pcie_t6050_warm_reset_done(bridge);
 	if (need_recycle) {
 		smc_locked = apple_pcie_t6050_recycle_lock(bridge);
-		if (!smc_locked) {
+		/*
+		 * A port the host powers has no sleep port's warm reset: the N1's power off and
+		 * on resets it instead.
+		 */
+		power_cycle = !smc_locked && apple_pcie_t6050_can_power_cycle(bridge);
+		if (!smc_locked && !power_cycle) {
 			pci_warn(bridge, "N1 recovery skipped: host cannot recycle port\n");
 			goto unlock;
 		}
@@ -1094,6 +1100,10 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 	if (!need_recycle) {
 		pci_dbg(bridge, "N1 after the sleep: reset by the host before its port came up\n");
 		ret = 0;
+	} else if (power_cycle) {
+		ret = apple_pcie_t6050_port_power_cycle(bridge);
+		if (!ret)
+			pci_dbg(bridge, "N1 powered off and on by the host\n");
 	} else {
 		ret = apple_pcie_t6050_port_recycle(bridge);
 		if (!ret)
@@ -1104,12 +1114,14 @@ static void centauri_t6050_rewake_worker(struct work_struct *work)
 		smc_locked = false;
 	}
 	if (ret) {
+		const char *reset = power_cycle ? "power cycle" : "warm reset";
+
 		if (ret != -ENOLINK && centauri_t6050_link_active(bridge)) {
-			pci_err(bridge, "N1 warm reset failed (%d); rescanning active link\n", ret);
+			pci_err(bridge, "N1 %s failed (%d); rescanning active link\n", reset, ret);
 			pci_rescan_bus(bus);
 		} else {
-			pci_err(bridge, "N1 after the sleep: no warm reset (%d); Wi-Fi and Bluetooth stay down\n",
-				ret);
+			pci_err(bridge, "N1 after the sleep: no %s (%d); Wi-Fi and Bluetooth stay down\n",
+				reset, ret);
 		}
 		goto unlock;
 	}
@@ -1201,15 +1213,16 @@ static void centauri_t6050_queue_rewake(struct pci_dev *fn)
 /*
  * The Wi-Fi transport saw a sign of a stopped firmware: Alpha left execution
  * stage 2, the command ring filled, or a command timed out. Re-check 2 s later
- * on the ordered, freezable recovery workqueue and warm-reset the N1 only if
- * the firmware is still stopped outside system sleep.
+ * on the ordered, freezable recovery workqueue and restart the N1 (its warm
+ * reset, or its power off and on where the host powers it) only if the firmware
+ * is still stopped outside system sleep.
  */
 void centauri_t6050_fault_report(struct centauri_t6050 *c, const char *why)
 {
 	struct centauri_t6050_rewake *rw = c ? c->recovery : NULL;
 	bool queued;
 
-	if (!rw || !c->warm_reset || READ_ONCE(c->removing))
+	if (!rw || !centauri_t6050_can_restart(c) || READ_ONCE(c->removing))
 		return;
 	guard(mutex)(&cen_recovery_lock);
 	if (cen_exiting || rw->fault_gave_up ||
@@ -1269,8 +1282,9 @@ static void centauri_t6050_fault_worker(struct work_struct *work)
 		dev_info(&fn->dev, "N1 firmware fault cleared; no restart\n");
 		goto put_fn;
 	}
-	if (!apple_pcie_t6050_can_recycle(rw->bridge)) {
-		pci_warn(rw->bridge, "N1 firmware stopped; host cannot recycle port for warm reset\n");
+	if (!apple_pcie_t6050_can_recycle(rw->bridge) &&
+	    !apple_pcie_t6050_can_power_cycle(rw->bridge)) {
+		pci_warn(rw->bridge, "N1 firmware stopped; host can neither recycle the port for a warm reset nor power the N1 off and on\n");
 		goto put_fn;
 	}
 
@@ -1288,7 +1302,7 @@ static void centauri_t6050_fault_worker(struct work_struct *work)
 	kref_get(&rw->ref);
 	queue_work(cen_rewake_wq, &rw->work);
 	mutex_unlock(&cen_recovery_lock);
-	pci_warn(rw->bridge, "N1 firmware stopped; restarting via warm reset\n");
+	pci_warn(rw->bridge, "N1 firmware stopped; restarting it\n");
 put_fn:
 	pci_dev_put(fn);
 put_sleep:

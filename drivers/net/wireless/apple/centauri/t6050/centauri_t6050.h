@@ -97,6 +97,14 @@ static inline bool centauri_t6050_can_restart(const struct centauri_t6050 *c)
 	return c->warm_reset || c->power_cycle;
 }
 
+/* N1 crash logs through the N1's diagnostics DMA (centauri_crashlog.c) */
+struct dentry;
+void centauri_t6050_crashlog_init(struct dentry *debugfs);
+void centauri_t6050_crashlog_exit(void);
+void centauri_t6050_crashlog_start(struct centauri_t6050 *c);
+void centauri_t6050_crashlog_stop(struct centauri_t6050 *c);
+void centauri_t6050_crashlog_halt(struct centauri_t6050 *c, const char *why);
+
 #if IS_ENABLED(CONFIG_APPLE_CENTAURI_T6050_WIFI)
 irqreturn_t centauri_t6050_alpha_irq(int irq, void *data);
 int centauri_t6050_wifi_register(struct centauri_t6050 *c);
@@ -110,6 +118,7 @@ void centauri_t6050_wifi_mark_failed(struct centauri_t6050 *c);
 void centauri_t6050_wifi_pm_complete(struct centauri_t6050 *c);
 int centauri_t6050_wifi_suspend(struct centauri_t6050 *c);
 int centauri_t6050_wifi_resume(struct centauri_t6050 *c);
+bool centauri_t6050_wifi_copy_scratch(struct centauri_t6050 *c, void *dst, size_t size);
 #else
 static inline irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
 {
@@ -163,6 +172,12 @@ static inline int centauri_t6050_wifi_suspend(struct centauri_t6050 *c)
 static inline int centauri_t6050_wifi_resume(struct centauri_t6050 *c)
 {
 	return 0;
+}
+
+static inline bool centauri_t6050_wifi_copy_scratch(struct centauri_t6050 *c, void *dst,
+						    size_t size)
+{
+	return false;
 }
 #endif
 #endif

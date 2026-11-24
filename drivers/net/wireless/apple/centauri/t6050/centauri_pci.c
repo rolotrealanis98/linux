@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/apple-centauri.h>
 #include <linux/dma-mapping.h>
@@ -58,6 +59,8 @@ static DEFINE_MUTEX(cen_recovery_lock);
 /* Held by recovery workers inside lock_system_sleep() so reboot_notify can drain active work. */
 static DEFINE_MUTEX(cen_active_lock);
 static struct workqueue_struct *cen_rewake_wq;
+/* debugfs centauri/: the N1's crash logs, which outlive a reset of the N1 (centauri_crashlog.c) */
+static struct dentry *cen_debugfs;
 static bool cen_exiting;
 static void centauri_t6050_rewake_worker(struct work_struct *work);
 static void centauri_t6050_fault_worker(struct work_struct *work);
@@ -874,6 +877,8 @@ static int centauri_t6050_quiesce(struct centauri_t6050 *c)
 	WRITE_ONCE(c->removing, true);
 	/* Pairs with control_ready: no new consumer can attach. */
 	smp_store_release(&c->ready, false);
+	/* A crash-log copy in progress (the N1's DMA, function 0 mastering) finishes first */
+	centauri_t6050_crashlog_stop(c);
 	cancel_delayed_work_sync(&c->boot_work);
 	/* Never hold boot_lock over an HCI close or Bluetooth work cancellation. */
 	ret = centauri_t6050_beta_call(c->recovery, false);
@@ -910,6 +915,7 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 {
 	struct pci_dev *fn = pci_get_slot(rw->bridge->subordinate, PCI_DEVFN(rw->slot, 0));
 	struct centauri_t6050 *c;
+	bool halted = false;
 	int ret = 0;
 
 	if (!fn)
@@ -971,9 +977,17 @@ static int centauri_t6050_rewake_teardown(struct centauri_t6050_rewake *rw)
 					sizeof(rw->fault_at) - sizeof(rw->fault_at[0]));
 				rw->fault_at[ARRAY_SIZE(rw->fault_at) - 1] = now;
 			}
+			halted = true;
 		}
 	}
 	mutex_unlock(&cen_recovery_lock);
+	/*
+	 * The firmware stopped and the N1 is about to be restarted: its crash logs are copied to
+	 * host memory first, by the N1's DMA while function 0 still masters the bus (the quiesce
+	 * below waits for the copy). Not from a link that is gone: nothing comes back.
+	 */
+	if (c && halted && centauri_t6050_link_active(rw->bridge))
+		centauri_t6050_crashlog_halt(c, "firmware stopped");
 	if (c)
 		ret = centauri_t6050_quiesce(c);
 	/* F0 may have unbound already; the independent owner holds its resources. */
@@ -1753,10 +1767,14 @@ static int __init centauri_t6050_init(void)
 		destroy_workqueue(cen_rewake_wq);
 		return ret;
 	}
+	cen_debugfs = debugfs_create_dir("centauri", NULL);
+	centauri_t6050_crashlog_init(cen_debugfs);
 	ret = pci_register_driver(&centauri_t6050_driver);
 	if (ret) {
 		unregister_reboot_notifier(&cen_reboot_nb);
 		destroy_workqueue(cen_rewake_wq);
+		debugfs_remove_recursive(cen_debugfs);
+		centauri_t6050_crashlog_exit();
 	}
 	return ret;
 }
@@ -1772,6 +1790,8 @@ static void __exit centauri_t6050_exit(void)
 	pci_unregister_driver(&centauri_t6050_driver);
 	/* Drains a pending rewake before the module's code goes */
 	destroy_workqueue(cen_rewake_wq);
+	debugfs_remove_recursive(cen_debugfs);
+	centauri_t6050_crashlog_exit();
 	list_for_each_entry_safe(rw, next, &cen_recovery_owners, node) {
 		list_del(&rw->node);
 		/* Retained DMA must keep its device/domain ownership even at unload. */

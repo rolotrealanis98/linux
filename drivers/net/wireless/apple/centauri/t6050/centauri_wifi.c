@@ -85,20 +85,25 @@ struct centauri_wifi_ps_window {
 
 /*
  * ACI probe (AirDrop research, contrib/omarchy-mac/airdrop): a root-only
- * debugfs file that sends one firmware command on interface 1 (AWDL) or
- * 2 (NAN), or a read-only query on interface 0, and returns the reply.
+ * debugfs file that sends one firmware command on interface 1 (AWDL),
+ * 2 (NAN) or 4 (soft AP), or a read-only query on interface 0, and returns
+ * the reply.
  * Off by default; root can switch it on at run time through
  * /sys/module/apple_centauri_t6050/parameters/aci_debug.
  */
 static bool aci_debug;
 module_param(aci_debug, bool, 0644);
 MODULE_PARM_DESC(aci_debug,
-		 "Allow the debugfs aci firmware command probe (AWDL/NAN interfaces) and log events to aci_events; 0 = off (default)");
+		 "Allow the debugfs aci firmware command probe (AWDL/NAN/AP interfaces) and log events to aci_events; 0 = off (default)");
 
-/* The ACI header: interface index at 0x0d (macOS 27.3 WLANACIAdapter: station 0, AWDL 1, NAN 2). */
+/*
+ * The ACI header: interface index at 0x0d (macOS 27.3 WLANACIAdapter: station 0, AWDL 1, NAN 2,
+ * hotspot/soft AP 4 in ACIHotspotAdapter).
+ */
 #define ACI_HDR_IFIDX 0x0d
 #define ACI_IF_STATION 0
 #define ACI_IF_MAX 2
+#define ACI_IF_AP 4
 #define ACI_EVENT_LOG 32
 #define ACI_EVENT_BYTES 64
 
@@ -110,7 +115,7 @@ struct aci_event_record {
 };
 
 /*
- * aci_debug: management-ring packets that name interface 1 or 2 (AWDL/NAN
+ * aci_debug: management-ring packets that name another interface (AWDL, NAN, AP
  * action frames from peers). After the 24-byte header come 0x60 bytes of RX
  * metadata, then the 802.11 frame.
  */
@@ -257,7 +262,7 @@ struct centauri_t6050_wifi {
 	struct delayed_work ps_work;
 	/* ACI probe (aci_debug): the interface the next command goes to. */
 	u8 command_ifidx;
-	/* A command went to interface 1 or 2: events may now be theirs. */
+	/* A command went to interface 1, 2 or 4: events may now be theirs. */
 	bool aci_other_if;
 	struct aci_event_record aci_events[ACI_EVENT_LOG];
 	unsigned int aci_event_count;
@@ -1315,7 +1320,7 @@ static void drain(struct centauri_t6050_wifi *wifi)
 					aci_event_record(wifi, packet, size,
 							 command, status);
 				/*
-				 * Once the probe has used interface 1 or 2,
+				 * Once the probe has used interface 1, 2 or 4,
 				 * an event naming another interface is not
 				 * the station's.
 				 */
@@ -4241,7 +4246,7 @@ out:
 }
 DEFINE_SHOW_ATTRIBUTE(link_info);
 
-/* One line per management-ring packet for interface 1 or 2, oldest first. */
+/* One line per management-ring packet for an interface other than 0, oldest first. */
 static int aci_frames_show(struct seq_file *s, void *unused)
 {
 	struct centauri_t6050_wifi *wifi = s->private;
@@ -4276,7 +4281,11 @@ DEFINE_SHOW_ATTRIBUTE(aci_frames);
  * (NAN) get their own system commands (configure 1, start 2, stop 3,
  * system capabilities 8 (macOS reads the AWDL defaults this way), set and
  * get interface configuration 12 and 13, interface status 20) and
- * their command groups (5 AWDL, 9 NAN). Connect (2), security (3), scan
+ * their command groups (5 AWDL, 9 NAN). Interface 4 (the firmware's soft
+ * AP, which runs its own beacons and WPA2/SAE handshakes) gets configure,
+ * start, stop, set and get interface configuration and interface status,
+ * and AciApDisconnectClient (group 19, op 0); its channel switch, low-power
+ * and vendor-IE commands stay refused. Connect (2), security (3), scan
  * (1), monitor mode (system 54, 55, 66) and power commands stay refused.
  */
 static bool aci_allowed(u8 ifidx, u32 id)
@@ -4287,6 +4296,10 @@ static bool aci_allowed(u8 ifidx, u32 id)
 		return group == 0 && (op == 0 || op == 8 || op == 10 ||
 				      op == 13 || op == 18 || op == 19 ||
 				      op == 20 || op == 50);
+	if (ifidx == ACI_IF_AP)
+		return (group == 0 && (op == 1 || op == 2 || op == 3 || op == 12 ||
+				       op == 13 || op == 20)) ||
+		       (group == 19 && op == 0);
 	if (ifidx > ACI_IF_MAX)
 		return false;
 	if (group == 0)

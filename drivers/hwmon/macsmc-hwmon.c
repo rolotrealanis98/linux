@@ -57,13 +57,13 @@
  * repeats it, so a crashed fan tool cannot leave a fan at a fixed speed. The
  * SMC does no thermal management of a fan in manual mode, so while a fan is
  * manual the driver also watches the guard temperatures (apple,fan-guard-keys)
- * and hands every manual fan back to the SMC at fan_guard_c. Both limits are
- * clamped to a sane range; neither can be switched off.
+ * and hands every manual fan back to the SMC at the limit the device tree gives
+ * (apple,fan-guard-millicelsius; the machine reports none itself). There is no
+ * built-in limit: keys without a limit refuse manual control. The lease is clamped
+ * to a sane range and cannot be switched off; fan_guard_c can only lower the limit.
  */
 #define MACSMC_FAN_LEASE_MIN_S		10U
 #define MACSMC_FAN_LEASE_MAX_S		3600U
-#define MACSMC_FAN_GUARD_MIN_C		40U
-#define MACSMC_FAN_GUARD_MAX_C		100U
 #define MACSMC_FAN_WATCH_MS		2000
 
 static unsigned int fan_lease_s = 120;
@@ -71,10 +71,10 @@ module_param(fan_lease_s, uint, 0644);
 MODULE_PARM_DESC(fan_lease_s,
 		 "Seconds a userspace fan target lasts without being written again, 10-3600 (default 120)");
 
-static unsigned int fan_guard_c = 90;
+static unsigned int fan_guard_c;
 module_param(fan_guard_c, uint, 0644);
 MODULE_PARM_DESC(fan_guard_c,
-		 "Guard temperature in degrees Celsius, 40-100: at or above it manual fans return to the SMC and new targets are refused (default 90)");
+		 "Guard temperature in degrees Celsius that can only lower the device tree's limit: at or above it manual fans return to the SMC and new targets are refused (default 0: the device tree's limit)");
 
 struct macsmc_hwmon_sensor {
 	struct apple_smc_key_info info;
@@ -149,6 +149,8 @@ struct macsmc_hwmon_fans {
 	/* apple,fan-guard-keys: listed, and how many of them this SMC has. */
 	bool guard_listed;
 	u32 guard_count;
+	/* apple,fan-guard-millicelsius; 0 when the device tree gives none (manual control is then refused). */
+	u32 guard_limit;
 	/* Ends userspace targets that lapse or that outlast a safe temperature. */
 	struct delayed_work watch;
 };
@@ -613,10 +615,17 @@ static bool macsmc_hwmon_fan_user_control(const struct macsmc_hwmon_fan *fan)
 	return fan->mode.macsmc_key && fan->manual_control;
 }
 
-/* The guard temperature in millidegrees Celsius, clamped. */
-static long macsmc_hwmon_guard_limit(void)
+/*
+ * The guard temperature in millidegrees Celsius: the device tree's limit, or a
+ * lower one from fan_guard_c. 0 when the device tree gave none.
+ */
+static long macsmc_hwmon_guard_limit(const struct macsmc_hwmon *hwmon)
 {
-	return clamp(fan_guard_c, MACSMC_FAN_GUARD_MIN_C, MACSMC_FAN_GUARD_MAX_C) * 1000L;
+	long limit = hwmon->fan.guard_limit;
+
+	if (limit && fan_guard_c && fan_guard_c < limit / 1000)
+		limit = fan_guard_c * 1000L;
+	return limit;
 }
 
 static unsigned long macsmc_hwmon_lease_jiffies(void)
@@ -641,7 +650,7 @@ static int macsmc_hwmon_fan_guard(struct macsmc_hwmon *hwmon)
 
 	if (!hwmon->fan.guard_listed)
 		return 0;
-	if (!hwmon->fan.guard_count)
+	if (!hwmon->fan.guard_count || !hwmon->fan.guard_limit)
 		return -ENODEV;
 
 	for (i = 0; i < hwmon->temp.count; i++) {
@@ -662,7 +671,7 @@ static int macsmc_hwmon_fan_guard(struct macsmc_hwmon *hwmon)
 	if (hottest == LONG_MIN)
 		return -ENODATA;
 
-	return hottest >= macsmc_hwmon_guard_limit() ? -EAGAIN : 0;
+	return hottest >= macsmc_hwmon_guard_limit(hwmon) ? -EAGAIN : 0;
 }
 
 /*
@@ -1096,6 +1105,11 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 	case hwmon_temp: {
 		struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[channel];
 
+		if (attr == hwmon_temp_crit) {
+			/* The guard limit, on the guard channels only (see is_visible). */
+			*val = macsmc_hwmon_guard_limit(hwmon);
+			return 0;
+		}
 		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, val);
 		/* A powered-down sensor's placeholder is not a temperature. */
 		if (!ret && sensor->has_no_data_below && *val < sensor->no_data_below)
@@ -1450,6 +1464,11 @@ static void macsmc_hwmon_parse_guard_keys(struct macsmc_hwmon *hwmon)
 	if (n <= 0)
 		return;
 	hwmon->fan.guard_listed = true;
+	if (of_property_read_u32(np, "apple,fan-guard-millicelsius", &hwmon->fan.guard_limit) ||
+	    !hwmon->fan.guard_limit) {
+		hwmon->fan.guard_limit = 0;
+		dev_warn(hwmon->dev, "apple,fan-guard-millicelsius is missing: manual fan control is refused\n");
+	}
 
 	for (i = 0; i < n; i++) {
 		struct macsmc_hwmon_sensor *sensor;
@@ -1467,6 +1486,9 @@ static void macsmc_hwmon_parse_guard_keys(struct macsmc_hwmon *hwmon)
 		}
 		if (!sensor->guard) {
 			sensor->guard = true;
+			/* tempN_crit: the limit userspace tools must stay below. */
+			if (hwmon->fan.guard_limit)
+				sensor->attrs |= HWMON_T_CRIT;
 			hwmon->fan.guard_count++;
 		}
 	}
@@ -2374,14 +2396,16 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
+	/* Before the channels are described: the guard keys gain a tempN_crit. */
+	if (hwmon->fan.count)
+		macsmc_hwmon_parse_guard_keys(hwmon);
+
 	ret = macsmc_hwmon_create_infos(hwmon);
 	if (ret)
 		return ret;
 
 	if (hwmon->fan.count) {
 		struct apple_smc_key_info info;
-
-		macsmc_hwmon_parse_guard_keys(hwmon);
 
 		if (!apple_smc_get_key_info(smc, SMC_KEY(Ftst), &info) &&
 		    info.type_code == __SMC_KEY('u', 'i', '8', ' ') &&

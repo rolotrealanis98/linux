@@ -126,11 +126,22 @@ properties:
       SMC FourCC keys of temperature channels (discovered with
       apple,discover-temperatures, or described by temperature-* children)
       that the driver watches while a fan is in manual mode from userspace.
-      The fan goes back to the SMC when the hottest of them reaches the
-      fan_guard_c module parameter, and no manual target is accepted until it
+      The fan goes back to the SMC when the hottest of them reaches
+      apple,fan-guard-millicelsius, and no manual target is accepted until it
       is below it again. Keys absent from the running firmware are skipped;
-      if none is left, manual fan control is refused. Without the property
-      there is no temperature guard (a target still lapses after fan_lease_s).
+      if none is left, or the limit is missing, manual fan control is
+      refused. Without the property there is no temperature guard (a target
+      still lapses after fan_lease_s). The guard channels get a tempN_crit
+      with the limit.
+
+  apple,fan-guard-millicelsius:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    description:
+      Temperature in millidegrees Celsius at which apple,fan-guard-keys
+      take manual fans back. The SMC reports no such limit and the driver
+      has none built in, so it must come from the device tree (the module
+      parameter fan_guard_c can only lower it).
 
   apple,thermal-pressure-key:
     $ref: /schemas/types.yaml#/definitions/string

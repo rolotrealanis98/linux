@@ -449,7 +449,7 @@ static int macsmc_fan_test_init(struct kunit *test)
 	t->temp[0] = t->temp[1] = FAN_TEST_T60;
 	test->priv = t;
 	fan_lease_s = 120;
-	fan_guard_c = 90;
+	fan_guard_c = 0;
 	kunit_activate_static_stub(test, apple_smc_read, fan_test_read);
 	kunit_activate_static_stub(test, apple_smc_write, fan_test_write);
 	return 0;
@@ -462,7 +462,7 @@ static void macsmc_fan_test_exit(struct kunit *test)
 	/* The SMC model only answers inside the test, so the watch never runs by itself. */
 	cancel_delayed_work_sync(&t->hwmon.fan.watch);
 	fan_lease_s = 120;
-	fan_guard_c = 90;
+	fan_guard_c = 0;
 }
 
 static void fan_test_released(struct kunit *test, struct macsmc_fan_test *t)
@@ -873,6 +873,7 @@ static void fan_test_guard(struct macsmc_fan_test *t)
 {
 	t->hwmon.fan.guard_listed = true;
 	t->hwmon.fan.guard_count = 2;
+	t->hwmon.fan.guard_limit = 90000;
 	t->temps[0].guard = true;
 	t->temps[1].guard = true;
 }
@@ -1049,19 +1050,36 @@ static void macsmc_fan_test_restore_cancels_watch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EBUSY);
 }
 
-/* The module parameters cannot be set to a lease or limit outside the safe range. */
+/* The lease is clamped; the guard limit is the device tree's and fan_guard_c can only lower it. */
 static void macsmc_fan_test_params_clamped(struct kunit *test)
 {
+	struct macsmc_fan_test *t = test->priv;
+
 	fan_lease_s = 0;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_lease_jiffies(), 10UL * HZ);
 	fan_lease_s = 1000000;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_lease_jiffies(), 3600UL * HZ);
+	t->hwmon.fan.guard_limit = 90000;
 	fan_guard_c = 0;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(), 40000L);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(&t->hwmon), 90000L);
 	fan_guard_c = 500;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(), 100000L);
-	fan_guard_c = 90;
-	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(), 90000L);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(&t->hwmon), 90000L);
+	fan_guard_c = 70;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(&t->hwmon), 70000L);
+	fan_guard_c = 0;
+	t->hwmon.fan.guard_limit = 0;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(&t->hwmon), 0L);
+}
+
+/* Guard keys without a limit in the device tree: manual control is refused, nothing is written. */
+static void macsmc_fan_test_no_limit_refuses(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+
+	fan_test_guard(t);
+	t->hwmon.fan.guard_limit = 0;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -ENODEV);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
 }
 
 static struct kunit_case macsmc_fan_test_cases[] = {
@@ -1084,6 +1102,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_relock_readback_fails),
 	KUNIT_CASE(macsmc_fan_test_relock_timeout),
 	KUNIT_CASE(macsmc_fan_test_manual_only_request),
+	KUNIT_CASE(macsmc_fan_test_no_limit_refuses),
 	KUNIT_CASE(macsmc_fan_test_guard_cool),
 	KUNIT_CASE(macsmc_fan_test_guard_hot_refuses),
 	KUNIT_CASE(macsmc_fan_test_guard_boundary),

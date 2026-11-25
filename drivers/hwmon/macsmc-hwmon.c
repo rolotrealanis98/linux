@@ -52,6 +52,30 @@
 #define FLT_MANT_MASK	GENMASK(22, 0)
 #define FLT_SIGN_MASK	BIT(31)
 
+/*
+ * A userspace fan target is a lease, not a setting: it lapses unless the writer
+ * repeats it, so a crashed fan tool cannot leave a fan at a fixed speed. The
+ * SMC does no thermal management of a fan in manual mode, so while a fan is
+ * manual the driver also watches the guard temperatures (apple,fan-guard-keys)
+ * and hands every manual fan back to the SMC at fan_guard_c. Both limits are
+ * clamped to a sane range; neither can be switched off.
+ */
+#define MACSMC_FAN_LEASE_MIN_S		10U
+#define MACSMC_FAN_LEASE_MAX_S		3600U
+#define MACSMC_FAN_GUARD_MIN_C		40U
+#define MACSMC_FAN_GUARD_MAX_C		100U
+#define MACSMC_FAN_WATCH_MS		2000
+
+static unsigned int fan_lease_s = 120;
+module_param(fan_lease_s, uint, 0644);
+MODULE_PARM_DESC(fan_lease_s,
+		 "Seconds a userspace fan target lasts without being written again, 10-3600 (default 120)");
+
+static unsigned int fan_guard_c = 90;
+module_param(fan_guard_c, uint, 0644);
+MODULE_PARM_DESC(fan_guard_c,
+		 "Guard temperature in degrees Celsius, 40-100: at or above it manual fans return to the SMC and new targets are refused (default 90)");
+
 struct macsmc_hwmon_sensor {
 	struct apple_smc_key_info info;
 	smc_key macsmc_key;
@@ -63,6 +87,8 @@ struct macsmc_hwmon_sensor {
 	bool die_seen;
 	/* One-shot log guard while a never-valid die sensor is skipped. */
 	bool die_warned;
+	/* Watched while a fan is in manual mode (apple,fan-guard-keys). */
+	bool guard;
 	/* Readings below no_data_below are powered-down placeholders, not temperatures. */
 	bool has_no_data_below;
 	s32 no_data_below;
@@ -81,6 +107,8 @@ struct macsmc_hwmon_fan {
 	bool manual_control;
 	/* Manual for a kernel thermal policy (macsmc_hwmon_fans_request()). */
 	bool kernel;
+	/* A userspace target lapses here unless it is written again. */
+	unsigned long lease_until;
 };
 
 struct macsmc_hwmon_sensors {
@@ -118,6 +146,11 @@ struct macsmc_hwmon_fans {
 	u32 manual;
 	/* Suspended, shut down or going away: every fan stays with the SMC. */
 	bool stopped;
+	/* apple,fan-guard-keys: listed, and how many of them this SMC has. */
+	bool guard_listed;
+	u32 guard_count;
+	/* Ends userspace targets that lapse or that outlast a safe temperature. */
+	struct delayed_work watch;
 };
 
 struct macsmc_hwmon {
@@ -580,6 +613,102 @@ static bool macsmc_hwmon_fan_user_control(const struct macsmc_hwmon_fan *fan)
 	return fan->mode.macsmc_key && fan->manual_control;
 }
 
+/* The guard temperature in millidegrees Celsius, clamped. */
+static long macsmc_hwmon_guard_limit(void)
+{
+	return clamp(fan_guard_c, MACSMC_FAN_GUARD_MIN_C, MACSMC_FAN_GUARD_MAX_C) * 1000L;
+}
+
+static unsigned long macsmc_hwmon_lease_jiffies(void)
+{
+	return (unsigned long)clamp(fan_lease_s, MACSMC_FAN_LEASE_MIN_S,
+				    MACSMC_FAN_LEASE_MAX_S) * HZ;
+}
+
+/*
+ * Whether a fan may be in manual mode now: 0 if so, -EAGAIN when the hottest
+ * guard temperature is at the limit, -ENODEV when the device tree lists guard
+ * keys this SMC does not have, and the read error when a guard temperature
+ * cannot be read or is implausible. Everything but 0 fails closed. Without
+ * apple,fan-guard-keys the machine has no guard and this returns 0. Called with
+ * the fan lock held.
+ */
+static int macsmc_hwmon_fan_guard(struct macsmc_hwmon *hwmon)
+{
+	long hottest = LONG_MIN, value;
+	u32 i;
+	int ret;
+
+	if (!hwmon->fan.guard_listed)
+		return 0;
+	if (!hwmon->fan.guard_count)
+		return -ENODEV;
+
+	for (i = 0; i < hwmon->temp.count; i++) {
+		struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[i];
+
+		if (!sensor->guard)
+			continue;
+		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, &value);
+		if (ret)
+			return ret;
+		/* A powered-down sensor reads a placeholder, not a temperature. */
+		if (sensor->has_no_data_below && value < sensor->no_data_below)
+			continue;
+		if (value < -40000 || value > 150000)
+			return -ERANGE;
+		hottest = max(hottest, value);
+	}
+	if (hottest == LONG_MIN)
+		return -ENODATA;
+
+	return hottest >= macsmc_hwmon_guard_limit() ? -EAGAIN : 0;
+}
+
+/*
+ * While a userspace target holds a fan, check every few seconds that the lease
+ * has not lapsed and the guard temperatures are below the limit; either way
+ * the fan goes back to the SMC, whose own loop can then raise it.
+ */
+static void macsmc_hwmon_fans_watch(struct work_struct *work)
+{
+	struct macsmc_hwmon *hwmon = container_of(to_delayed_work(work),
+						  struct macsmc_hwmon, fan.watch);
+	bool user = false;
+	int unsafe;
+	u32 i;
+
+	guard(mutex)(&hwmon->fan.lock);
+
+	if (hwmon->fan.stopped)
+		return;
+
+	for (i = 0; i < hwmon->fan.count; i++)
+		if (hwmon->fan.fans[i].manual && !hwmon->fan.fans[i].kernel)
+			user = true;
+	if (!user)
+		return;
+
+	unsafe = macsmc_hwmon_fan_guard(hwmon);
+	user = false;
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+		bool lapsed = time_after(jiffies, fan->lease_until);
+
+		if (!fan->manual || fan->kernel)
+			continue;
+		if (unsafe || lapsed) {
+			dev_info(hwmon->dev, "%s back to the SMC: %s\n", fan->label,
+				 unsafe ? "guard temperature reached or unreadable" : "target lease ended");
+			macsmc_hwmon_fan_auto(hwmon, fan);
+		} else {
+			user = true;
+		}
+	}
+	if (user)
+		schedule_delayed_work(&hwmon->fan.watch, msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
+}
+
 static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long val)
 {
 	struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[channel];
@@ -598,6 +727,13 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 	if (hwmon->fan.stopped)
 		return -EBUSY;
 
+	/* No new manual target while hot, and none the guard cannot vouch for. */
+	ret = macsmc_hwmon_fan_guard(hwmon);
+	if (ret) {
+		macsmc_hwmon_fan_auto(hwmon, fan);
+		return ret;
+	}
+
 	/* The SMC does no sanity checks on requested fan speeds. */
 	ret = macsmc_hwmon_read_key(hwmon->smc, &fan->min, 1, &min);
 	if (!ret)
@@ -610,8 +746,12 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 		/* Userspace takes the fan over from a kernel policy. */
 		fan->kernel = false;
 		ret = macsmc_hwmon_write_key(hwmon->smc, &fan->set, clamp(val, min, max));
-		if (ret >= 0)
+		if (ret >= 0) {
+			fan->lease_until = jiffies + macsmc_hwmon_lease_jiffies();
+			schedule_delayed_work(&hwmon->fan.watch,
+					      msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
 			return 0;
+		}
 	}
 	macsmc_hwmon_fan_auto(hwmon, fan);
 
@@ -935,6 +1075,8 @@ static void macsmc_hwmon_fans_restore_action(void *data)
 
 	scoped_guard(mutex, &hwmon->fan.lock)
 		hwmon->fan.stopped = true;
+	/* Not under the lock: the watch takes it. Stopped keeps it from rearming. */
+	cancel_delayed_work_sync(&hwmon->fan.watch);
 	macsmc_hwmon_fans_restore(hwmon);
 }
 
@@ -1287,6 +1429,43 @@ static int macsmc_hwmon_discover_temperatures(struct macsmc_hwmon *hwmon)
 	}
 
 	return 0;
+}
+
+/*
+ * apple,fan-guard-keys: temperature channels (discovered or described) watched
+ * while a fan is in manual mode. Keys this SMC lacks are skipped; if the
+ * property is there and none is left, manual control is refused (fail closed).
+ */
+static void macsmc_hwmon_parse_guard_keys(struct macsmc_hwmon *hwmon)
+{
+	struct device_node *np = hwmon->dev->of_node;
+	int i, n = of_property_count_strings(np, "apple,fan-guard-keys");
+
+	if (n <= 0)
+		return;
+	hwmon->fan.guard_listed = true;
+
+	for (i = 0; i < n; i++) {
+		struct macsmc_hwmon_sensor *sensor;
+		const char *key;
+
+		if (of_property_read_string_index(np, "apple,fan-guard-keys", i, &key) ||
+		    strlen(key) != 4) {
+			dev_warn(hwmon->dev, "ignoring an invalid fan guard key\n");
+			continue;
+		}
+		sensor = macsmc_hwmon_find_temp(hwmon, _SMC_KEY(key));
+		if (!sensor) {
+			dev_info(hwmon->dev, "fan guard key %s is not a temperature channel here; ignored\n", key);
+			continue;
+		}
+		if (!sensor->guard) {
+			sensor->guard = true;
+			hwmon->fan.guard_count++;
+		}
+	}
+	if (!hwmon->fan.guard_count)
+		dev_warn(hwmon->dev, "none of the fan guard keys is present: manual fan control is refused\n");
 }
 
 /*
@@ -1948,7 +2127,9 @@ static int macsmc_hwmon_cpu_owner_init(struct macsmc_hwmon *hwmon)
 /*
  * debugfs "keys": every key the SMC reports, with its type, size and flags, and the value of the
  * readable 32-bit float keys whose names start with 'T' (temperatures, in millidegrees Celsius)
- * or 'P' (power, in milliwatts). Which keys a machine has differs even between machines with
+ * or 'P' (power, in milliwatts), plus the fan keys (a readable ui8 starting with 'F' as its raw
+ * value, float keys starting with 'F' or 'fR' in milli-rpm: mode, count, speeds, targets, the
+ * SMC's own fan limits). Which keys a machine has differs even between machines with
  * the same SoC, so this list is how sensors for the device tree are found. Only key metadata is
  * queried and only those float keys are read; nothing is written.
  */
@@ -1963,6 +2144,19 @@ static void macsmc_hwmon_seq_fourcc(struct seq_file *m, u32 code)
 	}
 }
 
+/* The fan mode and count bytes (F0md, F1md, FNum, F0St, ...): a readable ui8 key starting with F. */
+static bool macsmc_hwmon_keys_fan_mode(smc_key key, const struct apple_smc_key_info *info)
+{
+	return (key >> 24) == 'F' && info->type_code == __SMC_KEY('u', 'i', '8', ' ') &&
+	       info->size == 1 && (info->flags & APPLE_SMC_READABLE);
+}
+
+/* The fan speeds (F0Ac, F0Mn, F0Mx, F0Tg) and the SMC's own limits (fRMN, fRMX), in milli-rpm. */
+static bool macsmc_hwmon_keys_fan_flt(smc_key key)
+{
+	return (key >> 24) == 'F' || ((key >> 24) == 'f' && ((key >> 16) & 0xff) == 'R');
+}
+
 static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 {
 	struct macsmc_hwmon *hwmon = m->private;
@@ -1973,7 +2167,7 @@ static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 	u32 i;
 	int ret;
 
-	seq_printf(m, "# %u keys: index key type size flags [value: T* in mC, P* in mW]\n",
+	seq_printf(m, "# %u keys: index key type size flags [value: T* in mC, P* in mW, F*/fR* in milli-rpm, F* ui8 raw]\n",
 		   smc->key_count);
 	for (i = 0; i < smc->key_count; i++) {
 		if (fatal_signal_pending(current))
@@ -1993,9 +2187,17 @@ static int macsmc_hwmon_keys_show(struct seq_file *m, void *unused)
 		seq_putc(m, ' ');
 		macsmc_hwmon_seq_fourcc(m, info.type_code);
 		seq_printf(m, " %3u %02x", info.size, info.flags);
-		if (info.type_code == __SMC_KEY('f', 'l', 't', ' ') && info.size == sizeof(u32) &&
+		if (macsmc_hwmon_keys_fan_mode(key, &info)) {
+			u8 mode;
+
+			ret = apple_smc_read_u8(smc, key, &mode);
+			if (ret < 0)
+				seq_printf(m, " read error %d", ret);
+			else
+				seq_printf(m, " %u", mode);
+		} else if (info.type_code == __SMC_KEY('f', 'l', 't', ' ') && info.size == sizeof(u32) &&
 		    (info.flags & APPLE_SMC_READABLE) &&
-		    ((key >> 24) == 'T' || (key >> 24) == 'P')) {
+		    ((key >> 24) == 'T' || (key >> 24) == 'P' || macsmc_hwmon_keys_fan_flt(key))) {
 			ret = macsmc_hwmon_read_f32_scaled(smc, key, &value, 1000);
 			if (ret < 0)
 				seq_printf(m, " read error %d", ret);
@@ -2129,6 +2331,7 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(&pdev->dev, &hwmon->fan.lock);
 	if (ret)
 		return ret;
+	INIT_DELAYED_WORK(&hwmon->fan.watch, macsmc_hwmon_fans_watch);
 
 	ret = devm_mutex_init(&pdev->dev, &hwmon->die_lock);
 	if (ret)
@@ -2171,6 +2374,8 @@ static int macsmc_hwmon_probe(struct platform_device *pdev)
 
 	if (hwmon->fan.count) {
 		struct apple_smc_key_info info;
+
+		macsmc_hwmon_parse_guard_keys(hwmon);
 
 		if (!apple_smc_get_key_info(smc, SMC_KEY(Ftst), &info) &&
 		    info.type_code == __SMC_KEY('u', 'i', '8', ' ') &&

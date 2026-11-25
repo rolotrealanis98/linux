@@ -116,6 +116,21 @@ properties:
       state at this temperature. Taken from the machine's ADT. Must be above
       apple,soc-die-passive-millicelsius. The trip reports the event without
       shutting the machine down.
+  apple,fan-guard-keys:
+    $ref: /schemas/types.yaml#/definitions/string-array
+    minItems: 1
+    maxItems: 16
+    items:
+      pattern: "^[A-Za-z0-9]{4}$"
+    description:
+      SMC FourCC keys of temperature channels (discovered with
+      apple,discover-temperatures, or described by temperature-* children)
+      that the driver watches while a fan is in manual mode from userspace.
+      The fan goes back to the SMC when the hottest of them reaches the
+      fan_guard_c module parameter, and no manual target is accepted until it
+      is below it again. Keys absent from the running firmware are skipped;
+      if none is left, manual fan control is refused. Without the property
+      there is no temperature guard (a target still lapses after fan_lease_s).
 
   apple,thermal-pressure-key:
     $ref: /schemas/types.yaml#/definitions/string

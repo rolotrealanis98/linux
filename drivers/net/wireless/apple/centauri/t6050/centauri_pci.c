@@ -262,6 +262,15 @@ static void centauri_t6050_free_boot(struct centauri_t6050 *c)
 {
 	struct device *dev = &c->pdev->dev;
 
+	/*
+	 * Nothing to stop on an N1 whose ROM boot never started (no firmware file, no
+	 * DMA, bus mastering never enabled): the config-space accesses of the DMA stop
+	 * hang the SoC at a restart in that state.
+	 */
+	if (!c->boot_attempted && !c->ipc && !c->firmware && !c->descriptor) {
+		dev_info(dev, "N1 never booted: leaving it untouched\n");
+		return;
+	}
 	if (!c->link_ready && c->boot_attempted) {
 		while (c->alpha_irqs.count)
 			free_irq(pci_irq_vector(c->alpha_irqs.pdev, --c->alpha_irqs.count), c);

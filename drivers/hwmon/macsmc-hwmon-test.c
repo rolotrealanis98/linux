@@ -1002,6 +1002,24 @@ static void macsmc_fan_test_lease(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
 }
 
+/* A hand-back the SMC refuses keeps the watch running until it succeeds. */
+static void macsmc_fan_test_watch_retries(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+
+	fan_test_guard(t);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	t->temp[0] = FAN_TEST_T95;
+	t->fail_key = SMC_KEY(F0Md);
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].manual);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->hwmon.fan.watch));
+	t->fail_key = 0;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
+}
+
 /* The watch leaves a fan a kernel policy holds alone. */
 static void macsmc_fan_test_watch_skips_kernel(struct kunit *test)
 {
@@ -1074,6 +1092,7 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_guard_none_present),
 	KUNIT_CASE(macsmc_fan_test_no_guard_keys),
 	KUNIT_CASE(macsmc_fan_test_lease),
+	KUNIT_CASE(macsmc_fan_test_watch_retries),
 	KUNIT_CASE(macsmc_fan_test_watch_skips_kernel),
 	KUNIT_CASE(macsmc_fan_test_restore_cancels_watch),
 	KUNIT_CASE(macsmc_fan_test_params_clamped),

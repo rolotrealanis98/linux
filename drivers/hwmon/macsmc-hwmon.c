@@ -698,9 +698,15 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 		if (!fan->manual || fan->kernel)
 			continue;
 		if (unsafe || lapsed) {
-			dev_info(hwmon->dev, "%s back to the SMC: %s\n", fan->label,
-				 unsafe ? "guard temperature reached or unreadable" : "target lease ended");
-			macsmc_hwmon_fan_auto(hwmon, fan);
+			/* A failed hand-back keeps the fan ours (c50540c8ef05): retry on the next tick. */
+			if (macsmc_hwmon_fan_auto(hwmon, fan)) {
+				dev_warn_ratelimited(hwmon->dev, "%s: cannot hand back to the SMC, retrying\n",
+						     fan->label);
+				user = true;
+			} else {
+				dev_info(hwmon->dev, "%s back to the SMC: %s\n", fan->label,
+					 unsafe ? "guard temperature reached or unreadable" : "target lease ended");
+			}
 		} else {
 			user = true;
 		}

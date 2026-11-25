@@ -122,6 +122,13 @@ const XYZ_OFFSET: usize = 6;
 /// rebind or a resume. The firmware keeps that calibration, so the reports can
 /// be started without it.
 const STATUS_UNSUPPORTED: u32 = 0xe000_02c7;
+/// The calibration state property, written after the calibration packets.
+/// The T6050 firmware takes the packets and the report interval but sends no
+/// report until it is 1 (it reads back 0 before); macOS keeps a
+/// `calibration_state` on the accel and gyro drivers there. Firmware that
+/// does not need it may answer it unsupported.
+const PROP_CALIBRATION_STATE: u32 = 61;
+const CALIBRATION_STATE_SET: u32 = 1;
 
 /// What the status of a calibration write means for the start of the reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +437,22 @@ impl Control {
                 held,
                 CALIBRATION.len()
             );
+        }
+        // Only firmware that needs the state refuses reports without it, so a
+        // refusal here is logged, not fatal.
+        match self.write(
+            PROP_CALIBRATION_STATE,
+            &CALIBRATION_STATE_SET.to_le_bytes(),
+        )? {
+            0 => {}
+            STATUS_UNSUPPORTED => {
+                dev_dbg!(self.dev, "calibration state not supported\n")
+            }
+            status => dev_warn!(
+                self.dev,
+                "calibration state refused: status {:#x}\n",
+                status
+            ),
         }
         Ok(())
     }

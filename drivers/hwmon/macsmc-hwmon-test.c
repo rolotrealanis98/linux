@@ -287,6 +287,8 @@ static struct kunit_suite macsmc_hwmon_test_suite = {
 #define FAN_TEST_T89	0x42b20000	/* 89.0f */
 #define FAN_TEST_T90	0x42b40000	/* 90.0f */
 #define FAN_TEST_T95	0x42be0000	/* 95.0f */
+#define FAN_TEST_T79	0x429e0000	/* 79.0f */
+#define FAN_TEST_T80	0x42a00000	/* 80.0f */
 
 struct macsmc_fan_test {
 	struct apple_smc smc;
@@ -874,6 +876,7 @@ static void fan_test_guard(struct macsmc_fan_test *t)
 	t->hwmon.fan.guard_listed = true;
 	t->hwmon.fan.guard_count = 2;
 	t->hwmon.fan.guard_limit = 90000;
+	t->hwmon.fan.guard_hyst = 10000;
 	t->temps[0].guard = true;
 	t->temps[1].guard = true;
 }
@@ -902,7 +905,23 @@ static void macsmc_fan_test_guard_cool(struct kunit *test)
 	fan_test_released(test, t);
 }
 
-/* Hot at the request: refused with -EAGAIN, nothing written, the fan stays with the SMC. */
+/* Both fans held at their maximum by the guard. */
+static void fan_test_held(struct kunit *test, struct macsmc_fan_test *t)
+{
+	int i;
+
+	KUNIT_EXPECT_TRUE(test, t->hwmon.fan.guard_hot);
+	for (i = 0; i < 2; i++) {
+		KUNIT_EXPECT_EQ(test, t->mode[i], MACSMC_FAN_MODE_MANUAL);
+		KUNIT_EXPECT_EQ(test, t->target[i], FAN_TEST_F5777);
+		KUNIT_EXPECT_TRUE(test, t->fans[i].guard_held);
+		KUNIT_EXPECT_FALSE(test, t->fans[i].kernel);
+	}
+	KUNIT_EXPECT_EQ(test, t->hwmon.fan.manual, 2);
+	KUNIT_EXPECT_TRUE(test, delayed_work_pending(&t->hwmon.fan.watch));
+}
+
+/* Hot at the request: the target is refused with -EAGAIN and every fan runs at its maximum. */
 static void macsmc_fan_test_guard_hot_refuses(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
@@ -910,8 +929,15 @@ static void macsmc_fan_test_guard_hot_refuses(struct kunit *test)
 	fan_test_guard(t);
 	t->temp[1] = FAN_TEST_T95;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
-	KUNIT_EXPECT_EQ(test, t->writes, 0);
+	fan_test_held(test, t);
+	/* Neither a new target nor a hand-back from userspace while held. */
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 1, 2500), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), -EAGAIN);
+	fan_test_held(test, t);
+	t->temp[1] = FAN_TEST_T60;
+	fan_test_watch(t);
 	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
 }
 
@@ -925,25 +951,46 @@ static void macsmc_fan_test_guard_boundary(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
 	t->temp[0] = FAN_TEST_T90;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
-	fan_test_released(test, t);
+	fan_test_held(test, t);
 }
 
-/* A manual fan goes back to the SMC when a guard temperature reaches the limit. */
+/*
+ * A guard temperature at the limit puts every fan at its maximum, also one the
+ * user did not set; the hold lasts until the hysteresis below the limit (80 C
+ * still holds, 79 C releases), and the lease does not end it.
+ */
 static void macsmc_fan_test_guard_trips(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
 
 	fan_test_guard(t);
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
-	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 1, 2500), 0);
 	t->temp[0] = FAN_TEST_T95;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T89;
+	t->fans[0].lease_until = jiffies - 1;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T80;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T79;
 	fan_test_watch(t);
 	fan_test_released(test, t);
 	KUNIT_EXPECT_FALSE(test, t->fans[1].manual);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
+	/* Cool again: userspace may set a target. */
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 0), 0);
+	fan_test_released(test, t);
 }
 
-/* A guard temperature that cannot be read is not a cool one. */
+/*
+ * A guard temperature that cannot be read is not a cool one: with a fan out of
+ * the SMC's loop the fans go to their maximum until it reads cool again.
+ */
 static void macsmc_fan_test_guard_read_fails(struct kunit *test)
 {
 	struct macsmc_fan_test *t = test->priv;
@@ -952,9 +999,97 @@ static void macsmc_fan_test_guard_read_fails(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
 	t->temp_fails = true;
 	fan_test_watch(t);
+	fan_test_held(test, t);
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp_fails = false;
+	fan_test_watch(t);
 	fan_test_released(test, t);
+	/* Unreadable with every fan at the SMC: refused, nothing written. */
+	t->temp_fails = true;
+	t->writes = 0;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EIO);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
 	fan_test_released(test, t);
+}
+
+/* The guard takes a fan a kernel policy holds; kernel requests leave held fans alone. */
+static void macsmc_fan_test_guard_takes_kernel(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+	struct device dev = {};
+
+	dev_set_drvdata(&dev, &t->hwmon);
+	t->fans[0].attrs = HWMON_F_TARGET | HWMON_F_MIN | HWMON_F_MAX;
+	t->fans[1].attrs = HWMON_F_TARGET | HWMON_F_MIN | HWMON_F_MAX;
+	fan_test_guard(t);
+	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(&dev, 500, 0), 0);
+	KUNIT_EXPECT_TRUE(test, t->fans[1].kernel);
+	t->temp[0] = FAN_TEST_T95;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	fan_test_held(test, t);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request(&dev, 500, 0), -ENODEV);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T60;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+	KUNIT_EXPECT_FALSE(test, t->fans[1].manual);
+	KUNIT_ASSERT_GT(test, macsmc_hwmon_fans_request(&dev, 500, 0), 0);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_fans_request(&dev, 0, 0), 0);
+	fan_test_released(test, t);
+}
+
+/* A fan that refuses its maximum goes back to the SMC; the hold retries it on each tick. */
+static void macsmc_fan_test_guard_max_refused(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+
+	fan_test_guard(t);
+	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
+	t->temp[0] = FAN_TEST_T95;
+	t->fail_key = SMC_KEY(F1Tg);
+	fan_test_watch(t);
+	KUNIT_EXPECT_TRUE(test, t->hwmon.fan.guard_hot);
+	KUNIT_EXPECT_TRUE(test, t->fans[0].guard_held);
+	KUNIT_EXPECT_EQ(test, t->target[0], FAN_TEST_F5777);
+	KUNIT_EXPECT_FALSE(test, t->fans[1].manual);
+	KUNIT_EXPECT_FALSE(test, t->fans[1].guard_held);
+	t->fail_key = 0;
+	fan_test_watch(t);
+	fan_test_held(test, t);
+	t->temp[0] = FAN_TEST_T60;
+	fan_test_watch(t);
+	fan_test_released(test, t);
+}
+
+/* Unbind, suspend and shutdown end a hold with the fans. */
+static void macsmc_fan_test_guard_restore(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+
+	fan_test_guard(t);
+	t->temp[0] = FAN_TEST_T95;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -EAGAIN);
+	fan_test_held(test, t);
+	macsmc_hwmon_fans_restore_action(&t->hwmon);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
+	KUNIT_EXPECT_FALSE(test, t->fans[1].guard_held);
+	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->hwmon.fan.watch));
+	fan_test_released(test, t);
+}
+
+/* Guard keys and a limit but no hysteresis in the device tree: manual control is refused. */
+static void macsmc_fan_test_no_hyst_refuses(struct kunit *test)
+{
+	struct macsmc_fan_test *t = test->priv;
+
+	fan_test_guard(t);
+	t->hwmon.fan.guard_hyst = 0;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), -ENODEV);
+	KUNIT_EXPECT_EQ(test, t->writes, 0);
+	KUNIT_EXPECT_FALSE(test, t->hwmon.fan.guard_hot);
 }
 
 /* Keys listed but none on this SMC: manual control is refused. */
@@ -1010,7 +1145,7 @@ static void macsmc_fan_test_watch_retries(struct kunit *test)
 
 	fan_test_guard(t);
 	KUNIT_ASSERT_EQ(test, macsmc_hwmon_set_fan(&t->hwmon, 0, 2500), 0);
-	t->temp[0] = FAN_TEST_T95;
+	t->fans[0].lease_until = jiffies - 1;
 	t->fail_key = SMC_KEY(F0Md);
 	fan_test_watch(t);
 	KUNIT_EXPECT_TRUE(test, t->fans[0].manual);
@@ -1066,6 +1201,8 @@ static void macsmc_fan_test_params_clamped(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(&t->hwmon), 90000L);
 	fan_guard_c = 70;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(&t->hwmon), 70000L);
+	t->hwmon.fan.guard_hyst = 10000;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_release(&t->hwmon), 60000L);
 	fan_guard_c = 0;
 	t->hwmon.fan.guard_limit = 0;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(&t->hwmon), 0L);
@@ -1108,6 +1245,10 @@ static struct kunit_case macsmc_fan_test_cases[] = {
 	KUNIT_CASE(macsmc_fan_test_guard_boundary),
 	KUNIT_CASE(macsmc_fan_test_guard_trips),
 	KUNIT_CASE(macsmc_fan_test_guard_read_fails),
+	KUNIT_CASE(macsmc_fan_test_guard_takes_kernel),
+	KUNIT_CASE(macsmc_fan_test_guard_max_refused),
+	KUNIT_CASE(macsmc_fan_test_guard_restore),
+	KUNIT_CASE(macsmc_fan_test_no_hyst_refuses),
 	KUNIT_CASE(macsmc_fan_test_guard_none_present),
 	KUNIT_CASE(macsmc_fan_test_no_guard_keys),
 	KUNIT_CASE(macsmc_fan_test_lease),

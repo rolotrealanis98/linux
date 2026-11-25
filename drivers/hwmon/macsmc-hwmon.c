@@ -56,11 +56,16 @@
  * A userspace fan target is a lease, not a setting: it lapses unless the writer
  * repeats it, so a crashed fan tool cannot leave a fan at a fixed speed. The
  * SMC does no thermal management of a fan in manual mode, so while a fan is
- * manual the driver also watches the guard temperatures (apple,fan-guard-keys)
- * and hands every manual fan back to the SMC at the limit the device tree gives
- * (apple,fan-guard-millicelsius; the machine reports none itself). There is no
- * built-in limit: keys without a limit refuse manual control. The lease is clamped
- * to a sane range and cannot be switched off; fan_guard_c can only lower the limit.
+ * manual the driver also watches the guard temperatures (apple,fan-guard-keys).
+ * At the limit the device tree gives (apple,fan-guard-millicelsius; the machine
+ * reports none itself) it does not hand the fans back: on machines whose SMC
+ * leaves its fans at their minimum under Linux that would take the cooling away
+ * when it is needed most. It runs every fan it may set at its maximum instead,
+ * holds them there until the hottest guard temperature is
+ * apple,fan-guard-hysteresis-millicelsius below the limit, and only then hands
+ * them back to the SMC. There is no built-in limit or margin: guard keys without
+ * both refuse manual control. The lease is clamped to a sane range and cannot be
+ * switched off; fan_guard_c can only lower the limit.
  */
 #define MACSMC_FAN_LEASE_MIN_S		10U
 #define MACSMC_FAN_LEASE_MAX_S		3600U
@@ -74,7 +79,7 @@ MODULE_PARM_DESC(fan_lease_s,
 static unsigned int fan_guard_c;
 module_param(fan_guard_c, uint, 0644);
 MODULE_PARM_DESC(fan_guard_c,
-		 "Guard temperature in degrees Celsius that can only lower the device tree's limit: at or above it manual fans return to the SMC and new targets are refused (default 0: the device tree's limit)");
+		 "Guard temperature in degrees Celsius that can only lower the device tree's limit: at or above it every fan runs at its maximum until the device tree's hysteresis below it, and new targets are refused (default 0: the device tree's limit)");
 
 struct macsmc_hwmon_sensor {
 	struct apple_smc_key_info info;
@@ -109,6 +114,8 @@ struct macsmc_hwmon_fan {
 	bool kernel;
 	/* A userspace target lapses here unless it is written again. */
 	unsigned long lease_until;
+	/* Held at its maximum by the fan guard until it is cool again. */
+	bool guard_held;
 };
 
 struct macsmc_hwmon_sensors {
@@ -151,6 +158,10 @@ struct macsmc_hwmon_fans {
 	u32 guard_count;
 	/* apple,fan-guard-millicelsius; 0 when the device tree gives none (manual control is then refused). */
 	u32 guard_limit;
+	/* apple,fan-guard-hysteresis-millicelsius: the hold ends this far below the limit; 0 refuses. */
+	u32 guard_hyst;
+	/* The guard tripped: the fans it may set run at their maximum until it is cool. */
+	bool guard_hot;
 	/* Ends userspace targets that lapse or that outlast a safe temperature. */
 	struct delayed_work watch;
 };
@@ -506,6 +517,7 @@ static int macsmc_hwmon_fan_set_auto(struct macsmc_hwmon *hwmon,
 		return ret;
 	fan->manual = false;
 	fan->kernel = false;
+	fan->guard_held = false;
 	hwmon->fan.manual--;
 	return 0;
 }
@@ -634,25 +646,28 @@ static unsigned long macsmc_hwmon_lease_jiffies(void)
 				    MACSMC_FAN_LEASE_MAX_S) * HZ;
 }
 
-/*
- * Whether a fan may be in manual mode now: 0 if so, -EAGAIN when the hottest
- * guard temperature is at the limit, -ENODEV when the device tree lists guard
- * keys this SMC does not have, and the read error when a guard temperature
- * cannot be read or is implausible. Everything but 0 fails closed. Without
- * apple,fan-guard-keys the machine has no guard and this returns 0. Called with
- * the fan lock held.
- */
-static int macsmc_hwmon_fan_guard(struct macsmc_hwmon *hwmon)
+/* The temperature below which the guard hands its fans back, in millidegrees Celsius. */
+static long macsmc_hwmon_guard_release(const struct macsmc_hwmon *hwmon)
 {
-	long hottest = LONG_MIN, value;
+	return macsmc_hwmon_guard_limit(hwmon) - hwmon->fan.guard_hyst;
+}
+
+/*
+ * The hottest guard temperature: 0 and *hottest, -ENODEV when the device tree
+ * lists guard keys this SMC does not have or gives no limit or hysteresis, and
+ * the read error when a guard temperature cannot be read or is implausible.
+ * Called with the fan lock held.
+ */
+static int macsmc_hwmon_guard_hottest(struct macsmc_hwmon *hwmon, long *hottest)
+{
+	long value;
 	u32 i;
 	int ret;
 
-	if (!hwmon->fan.guard_listed)
-		return 0;
-	if (!hwmon->fan.guard_count || !hwmon->fan.guard_limit)
+	if (!hwmon->fan.guard_count || !hwmon->fan.guard_limit || !hwmon->fan.guard_hyst)
 		return -ENODEV;
 
+	*hottest = LONG_MIN;
 	for (i = 0; i < hwmon->temp.count; i++) {
 		struct macsmc_hwmon_sensor *sensor = &hwmon->temp.sensors[i];
 
@@ -666,24 +681,132 @@ static int macsmc_hwmon_fan_guard(struct macsmc_hwmon *hwmon)
 			continue;
 		if (value < -40000 || value > 150000)
 			return -ERANGE;
-		hottest = max(hottest, value);
+		*hottest = max(*hottest, value);
 	}
-	if (hottest == LONG_MIN)
-		return -ENODATA;
+	return *hottest == LONG_MIN ? -ENODATA : 0;
+}
 
+/*
+ * Whether a fan may be in manual mode now: 0 if so, -EAGAIN when the hottest
+ * guard temperature is at the limit, and the error of
+ * macsmc_hwmon_guard_hottest() otherwise. Everything but 0 fails closed.
+ * Without apple,fan-guard-keys the machine has no guard and this returns 0.
+ * Called with the fan lock held.
+ */
+static int macsmc_hwmon_fan_guard(struct macsmc_hwmon *hwmon)
+{
+	long hottest;
+	int ret;
+
+	if (!hwmon->fan.guard_listed)
+		return 0;
+	ret = macsmc_hwmon_guard_hottest(hwmon, &hottest);
+	if (ret)
+		return ret;
 	return hottest >= macsmc_hwmon_guard_limit(hwmon) ? -EAGAIN : 0;
+}
+
+/* The guard sets the fans the device tree lets the OS set, and any fan already out of the SMC's loop. */
+static bool macsmc_hwmon_fan_guarded(const struct macsmc_hwmon_fan *fan)
+{
+	return fan->mode.macsmc_key && (fan->manual_control || fan->manual);
+}
+
+/* One fan to its maximum for the guard. Called with the fan lock held. */
+static int macsmc_hwmon_fan_guard_max(struct macsmc_hwmon *hwmon,
+				      struct macsmc_hwmon_fan *fan)
+{
+	long max;
+	int ret;
+
+	ret = macsmc_hwmon_read_key(hwmon->smc, &fan->max, 1, &max);
+	if (!ret && max <= 0)
+		ret = -EIO;
+	if (!ret)
+		ret = macsmc_hwmon_fan_manual(hwmon, fan);
+	if (ret)
+		return ret;
+	/* The guard takes the fan from userspace or a kernel policy. */
+	fan->kernel = false;
+	fan->guard_held = true;
+	ret = macsmc_hwmon_write_key(hwmon->smc, &fan->set, max);
+	return ret < 0 ? ret : 0;
+}
+
+/*
+ * The guard tripped, or cannot read its temperatures while a fan is out of the
+ * SMC's loop: every fan it may set goes to its maximum and stays there until
+ * the watch finds the hottest guard temperature below the release temperature.
+ * A fan that refuses its maximum is handed back to the SMC rather than left at
+ * an earlier target, and tried again on the next tick. Called with the fan lock
+ * held.
+ */
+static void macsmc_hwmon_fans_guard_hold(struct macsmc_hwmon *hwmon, int why)
+{
+	u32 i;
+
+	if (!hwmon->fan.guard_hot)
+		dev_warn(hwmon->dev, "fan guard: %s, every fan at its maximum until below %ld mC\n",
+			 why == -EAGAIN ? "guard temperature reached" : "guard temperature unreadable",
+			 macsmc_hwmon_guard_release(hwmon));
+	hwmon->fan.guard_hot = true;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+		int ret;
+
+		if (fan->guard_held || !macsmc_hwmon_fan_guarded(fan))
+			continue;
+		ret = macsmc_hwmon_fan_guard_max(hwmon, fan);
+		if (ret) {
+			dev_warn_ratelimited(hwmon->dev, "%s: cannot run at its maximum for the guard (%d)\n",
+					     fan->label, ret);
+			fan->guard_held = false;
+			macsmc_hwmon_fan_auto(hwmon, fan);
+		}
+	}
+	schedule_delayed_work(&hwmon->fan.watch, msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
+}
+
+/* Cool again: every fan the guard holds goes back to the SMC. Called with the fan lock held. */
+static void macsmc_hwmon_fans_guard_release(struct macsmc_hwmon *hwmon, long hottest)
+{
+	bool held = false;
+	u32 i;
+
+	for (i = 0; i < hwmon->fan.count; i++) {
+		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
+
+		if (!fan->guard_held)
+			continue;
+		/* A failed hand-back keeps the fan ours (c50540c8ef05): retry on the next tick. */
+		if (macsmc_hwmon_fan_auto(hwmon, fan)) {
+			dev_warn_ratelimited(hwmon->dev, "%s: cannot hand back to the SMC, retrying\n",
+					     fan->label);
+			held = true;
+		}
+	}
+	if (held) {
+		schedule_delayed_work(&hwmon->fan.watch, msecs_to_jiffies(MACSMC_FAN_WATCH_MS));
+		return;
+	}
+	hwmon->fan.guard_hot = false;
+	dev_info(hwmon->dev, "fan guard: %ld mC, the fans are back with the SMC\n", hottest);
 }
 
 /*
  * While a userspace target holds a fan, check every few seconds that the lease
- * has not lapsed and the guard temperatures are below the limit; either way
- * the fan goes back to the SMC, whose own loop can then raise it.
+ * has not lapsed and the guard temperatures are below the limit. A lapsed
+ * lease hands the fan back to the SMC; a guard temperature at the limit (or
+ * one that cannot be read) puts every fan at its maximum until the hottest is
+ * the hysteresis below the limit, and only then hands them back.
  */
 static void macsmc_hwmon_fans_watch(struct work_struct *work)
 {
 	struct macsmc_hwmon *hwmon = container_of(to_delayed_work(work),
 						  struct macsmc_hwmon, fan.watch);
 	bool user = false;
+	long hottest;
 	int unsafe;
 	u32 i;
 
@@ -692,6 +815,16 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 	if (hwmon->fan.stopped)
 		return;
 
+	if (hwmon->fan.guard_hot) {
+		unsafe = macsmc_hwmon_guard_hottest(hwmon, &hottest);
+		if (!unsafe && hottest < macsmc_hwmon_guard_release(hwmon))
+			macsmc_hwmon_fans_guard_release(hwmon, hottest);
+		else
+			/* Still hot or unreadable: keep (or take again) every fan at its maximum. */
+			macsmc_hwmon_fans_guard_hold(hwmon, unsafe ? unsafe : -EAGAIN);
+		return;
+	}
+
 	for (i = 0; i < hwmon->fan.count; i++)
 		if (hwmon->fan.fans[i].manual && !hwmon->fan.fans[i].kernel)
 			user = true;
@@ -699,22 +832,25 @@ static void macsmc_hwmon_fans_watch(struct work_struct *work)
 		return;
 
 	unsafe = macsmc_hwmon_fan_guard(hwmon);
+	if (unsafe) {
+		macsmc_hwmon_fans_guard_hold(hwmon, unsafe);
+		return;
+	}
+
 	user = false;
 	for (i = 0; i < hwmon->fan.count; i++) {
 		struct macsmc_hwmon_fan *fan = &hwmon->fan.fans[i];
-		bool lapsed = time_after(jiffies, fan->lease_until);
 
 		if (!fan->manual || fan->kernel)
 			continue;
-		if (unsafe || lapsed) {
+		if (time_after(jiffies, fan->lease_until)) {
 			/* A failed hand-back keeps the fan ours (c50540c8ef05): retry on the next tick. */
 			if (macsmc_hwmon_fan_auto(hwmon, fan)) {
 				dev_warn_ratelimited(hwmon->dev, "%s: cannot hand back to the SMC, retrying\n",
 						     fan->label);
 				user = true;
 			} else {
-				dev_info(hwmon->dev, "%s back to the SMC: %s\n", fan->label,
-					 unsafe ? "guard temperature reached or unreadable" : "target lease ended");
+				dev_info(hwmon->dev, "%s back to the SMC: target lease ended\n", fan->label);
 			}
 		} else {
 			user = true;
@@ -737,17 +873,26 @@ static int macsmc_hwmon_set_fan(struct macsmc_hwmon *hwmon, int channel, long va
 
 	guard(mutex)(&hwmon->fan.lock);
 
+	/* While the guard holds the fans at their maximum, only it hands them back. */
+	if (hwmon->fan.guard_hot)
+		return -EAGAIN;
 	if (!val)
 		return macsmc_hwmon_fan_auto(hwmon, fan);
 	if (hwmon->fan.stopped)
 		return -EBUSY;
 
-	/* No new manual target while hot, and none the guard cannot vouch for. */
+	/*
+	 * No new manual target while hot: the guard runs every fan at its
+	 * maximum instead. None the guard cannot vouch for either; if a fan is
+	 * already out of the SMC's loop then, the guard holds the fans too.
+	 */
 	ret = macsmc_hwmon_fan_guard(hwmon);
-	if (ret) {
-		macsmc_hwmon_fan_auto(hwmon, fan);
+	if (ret == -EAGAIN || (ret && ret != -ENODEV && hwmon->fan.manual)) {
+		macsmc_hwmon_fans_guard_hold(hwmon, ret);
 		return ret;
 	}
+	if (ret)
+		return ret;
 
 	/* The SMC does no sanity checks on requested fan speeds. */
 	ret = macsmc_hwmon_read_key(hwmon->smc, &fan->min, 1, &min);
@@ -1080,6 +1225,7 @@ static void macsmc_hwmon_fans_restore(struct macsmc_hwmon *hwmon)
 	guard(mutex)(&hwmon->fan.lock);
 	for (i = 0; i < hwmon->fan.count; i++)
 		macsmc_hwmon_fan_set_auto(hwmon, &hwmon->fan.fans[i]);
+	hwmon->fan.guard_hot = false;
 	if (hwmon->fan.unlocked && !hwmon->fan.manual)
 		macsmc_hwmon_fans_relock(hwmon);
 }
@@ -1108,6 +1254,11 @@ static int macsmc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		if (attr == hwmon_temp_crit) {
 			/* The guard limit, on the guard channels only (see is_visible). */
 			*val = macsmc_hwmon_guard_limit(hwmon);
+			return 0;
+		}
+		if (attr == hwmon_temp_crit_hyst) {
+			/* Where the guard hands the fans back after a hold. */
+			*val = macsmc_hwmon_guard_release(hwmon);
 			return 0;
 		}
 		ret = macsmc_hwmon_read_key(hwmon->smc, sensor, 1000, val);
@@ -1469,6 +1620,13 @@ static void macsmc_hwmon_parse_guard_keys(struct macsmc_hwmon *hwmon)
 		hwmon->fan.guard_limit = 0;
 		dev_warn(hwmon->dev, "apple,fan-guard-millicelsius is missing: manual fan control is refused\n");
 	}
+	if (hwmon->fan.guard_limit &&
+	    (of_property_read_u32(np, "apple,fan-guard-hysteresis-millicelsius",
+				  &hwmon->fan.guard_hyst) ||
+	     !hwmon->fan.guard_hyst || hwmon->fan.guard_hyst >= hwmon->fan.guard_limit)) {
+		hwmon->fan.guard_hyst = 0;
+		dev_warn(hwmon->dev, "apple,fan-guard-hysteresis-millicelsius is missing or not below the limit: manual fan control is refused\n");
+	}
 
 	for (i = 0; i < n; i++) {
 		struct macsmc_hwmon_sensor *sensor;
@@ -1486,9 +1644,9 @@ static void macsmc_hwmon_parse_guard_keys(struct macsmc_hwmon *hwmon)
 		}
 		if (!sensor->guard) {
 			sensor->guard = true;
-			/* tempN_crit: the limit userspace tools must stay below. */
-			if (hwmon->fan.guard_limit)
-				sensor->attrs |= HWMON_T_CRIT;
+			/* tempN_crit: the limit userspace tools must stay below; _hyst: the release. */
+			if (hwmon->fan.guard_limit && hwmon->fan.guard_hyst)
+				sensor->attrs |= HWMON_T_CRIT | HWMON_T_CRIT_HYST;
 			hwmon->fan.guard_count++;
 		}
 	}

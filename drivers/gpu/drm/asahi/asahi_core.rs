@@ -157,6 +157,14 @@ module! {
             default: 1,
             description: "Enable single-layer D32 compressed 2x/4x ZLS admission",
         },
+        m5_controller_defaults: u32 {
+            default: 0,
+            description: "M5 Pro: 1 gives a board without a GPU power-controller configuration of its own (J716s) one: the M5 Pro's, with the part's leakage from its calibration words; 0 (default) leaves the firmware's default budget",
+        },
+        m5_pause_timeout_us: u32 {
+            default: 0,
+            description: "M5 experiment: firmware scheduling (DSF) pause timeout, us (HW data +0x271c; 0 keeps the encoded 150, 0xffffffff waits without a timeout)",
+        },
         debug_flags: u64 {
             default: 0,
             // permissions: 0o644,

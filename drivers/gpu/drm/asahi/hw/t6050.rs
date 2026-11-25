@@ -6,6 +6,7 @@
 use crate::g17::{Config, CoreLayout, CrashBuffers, FirmwareProfile, Identity};
 use crate::hw::{GpuGen, GpuVariant};
 use crate::regs::G17Id;
+use kernel::prelude::*;
 
 /// M5 Pro (J714s): ID variant 3, GPU variant S, on bare metal like the M5 Max.
 pub(crate) const CONFIG: Config = Config {
@@ -174,6 +175,18 @@ pub(crate) const CONFIG: Config = Config {
         deflake: crate::g17::fw::render::Deflake::TWO_CLUSTERS,
         compute_blocks: crate::g17::fw::freelist::COMPUTE_BLOCKS,
     },
+};
+
+/// The machine compatible of the 16-inch M5 Pro.
+const J716S_MACHINE: &[u8] = b"apple,j716s";
+
+/// M5 Pro, 16-inch (J716s): [`CONFIG`] with the J716s board, whose perf-state voltages differ
+/// from J714's in every active state, and the same firmware builds. Its ID registers are J714's
+/// (variant 3), so the machine compatible selects it ([`config`]). The builds' InitData layouts
+/// pick the graph, so one board serves 27.0, 27.2 and 27.3.
+pub(crate) const CONFIG_J716S: Config = Config {
+    m5: Some(&crate::g17::fw::m5::initdata::J716S),
+    ..CONFIG
 };
 
 /// M5 Max: ID variant 4, GPU variant C, HAL generation 300 like the M5 Pro.
@@ -397,14 +410,33 @@ pub(crate) const CONFIG_ULTRA: Config = Config {
 
 // Each compute operand bank holds 6 KiB per core slot of the board.
 const _: () = {
-    use crate::g17::fw::m5::initdata::{J714, J716C, J775D};
+    use crate::g17::fw::m5::initdata::{J714, J716C, J716S, J775D};
     assert!(CONFIG.core_layout.operand_state.bank_bytes() == J714.gpu_cores * 0x1800);
+    assert!(CONFIG_J716S.core_layout.operand_state.bank_bytes() == J716S.gpu_cores * 0x1800);
     assert!(CONFIG_MAX.core_layout.operand_state.bank_bytes() == J716C.gpu_cores * 0x1800);
     assert!(CONFIG_ULTRA.core_layout.operand_state.bank_bytes() == J775D.gpu_cores * 0x1800);
 };
 
-/// Every T6050 board binds the same compatible; the ID registers select the configuration.
+/// Whether the machine's compatible list (the root node's) names `compatible`.
+fn machine_is(compatible: &[u8]) -> bool {
+    let Some(root) = kernel::of::root() else {
+        return false;
+    };
+    let Ok(machine) = root.get_property::<KVec<u8>>(kernel::c_str!("compatible")) else {
+        return false;
+    };
+    machine.split(|byte| *byte == 0).any(|name| name == compatible)
+}
+
+/// Every T6050 board binds the same compatible; the ID registers select the configuration. The
+/// two M5 Pro boards read the same ID registers and differ in their tables, so the machine
+/// compatible tells the 16-inch one (J716s) from the 14-inch one (J714s), which keeps [`CONFIG`].
 pub(crate) fn config(id: &G17Id) -> Option<&'static Config> {
-    [&CONFIG, &CONFIG_MAX, &CONFIG_ULTRA].into_iter().find(|cfg| id.family == cfg.identity.family
+    let pro = if machine_is(J716S_MACHINE) {
+        &CONFIG_J716S
+    } else {
+        &CONFIG
+    };
+    [pro, &CONFIG_MAX, &CONFIG_ULTRA].into_iter().find(|cfg| id.family == cfg.identity.family
         && id.variant == cfg.identity.variant && id.num_dies == cfg.identity.num_dies)
 }

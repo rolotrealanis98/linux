@@ -156,6 +156,10 @@ struct Kind {
     /// The size of one raw count in m/s^2 or rad/s, in billionths.
     scale_nano: i32,
     protocol: &'static Protocol,
+    /// The firmware reports the gravity vector rather than the reaction to
+    /// it, so every axis is negated to give the IIO convention (+1 g up on a
+    /// device lying flat).
+    negate: bool,
 }
 
 impl Kind {
@@ -171,6 +175,7 @@ static ACCEL: Kind = Kind {
     chan_type: bindings::BINDINGS_IIO_ACCEL,
     scale_nano: 149_638,
     protocol: &PROTOCOL_V1,
+    negate: false,
 };
 
 static ACCEL_T8142: Kind = Kind {
@@ -178,6 +183,21 @@ static ACCEL_T8142: Kind = Kind {
     chan_type: bindings::BINDINGS_IIO_ACCEL,
     scale_nano: 149_638,
     protocol: &PROTOCOL_T8142,
+    negate: false,
+};
+
+/// The T6050 (J716s) accelerometer reports gravity itself: lying flat it
+/// reads z -9.65 m/s^2, with the back edge lifted (keyboard toward the user)
+/// y -7.4 and z -6.3, with the right side lifted x -4.8. All three axes are
+/// the opposite of the IIO convention. Its gyroscope already follows the
+/// right-hand rule in the same frame (x right, y toward the hinge, z up) and
+/// is left as it is.
+static ACCEL_T6050: Kind = Kind {
+    name: c"aop-sensors-accel",
+    chan_type: bindings::BINDINGS_IIO_ACCEL,
+    scale_nano: 149_638,
+    protocol: &PROTOCOL_V1,
+    negate: true,
 };
 
 /// pi / (180 * 65536) rad/s per count.
@@ -186,6 +206,7 @@ static GYRO: Kind = Kind {
     chan_type: bindings::BINDINGS_IIO_ANGL_VEL,
     scale_nano: 266,
     protocol: &PROTOCOL_V1,
+    negate: false,
 };
 
 static GYRO_T8142: Kind = Kind {
@@ -193,6 +214,7 @@ static GYRO_T8142: Kind = Kind {
     chan_type: bindings::BINDINGS_IIO_ANGL_VEL,
     scale_nano: 266,
     protocol: &PROTOCOL_T8142,
+    negate: false,
 };
 
 /// Decodes a sample report into its X, Y and Z counts.
@@ -728,7 +750,10 @@ unsafe impl Sync for IioPtr {}
 
 impl FakehidListener for State {
     fn process_fakehid_report(&self, data: &[u8]) -> Result<()> {
-        let xyz = decode(data).ok_or(EMSGSIZE)?;
+        let mut xyz = decode(data).ok_or(EMSGSIZE)?;
+        if self.kind.negate {
+            xyz = xyz.map(i32::wrapping_neg);
+        }
         *self.sample.lock() = Sample { xyz, valid: true };
         // SAFETY: The listener is removed before the IIO device is freed.
         let timestamp = unsafe { bindings::iio_get_time_ns(self.iio.0) };
@@ -1236,6 +1261,7 @@ kernel::of_device_table!(
             of::DeviceId::new(c_str!("apple,t8142-aop-gyro")),
             &GYRO_T8142
         ),
+        (of::DeviceId::new(c_str!("apple,t6050-aop-accel")), &ACCEL_T6050),
         (of::DeviceId::new(c_str!("apple,aop-accel")), &ACCEL),
         (of::DeviceId::new(c_str!("apple,aop-gyro")), &GYRO),
     ]

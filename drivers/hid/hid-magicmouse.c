@@ -383,9 +383,13 @@ struct effect_job {
  * @tp26_button: Button state of the last Trackpad26 frame.
  * @mtp_c1fe: Whether the MTP trackpad sends the J700 C1FE report layout.
  * @mtp_palms: Whether the controller's contact classes are trusted for palms
- *             on the standard MTP report (T6041, J616s, J813, J815).
+ *             on the standard MTP report (T6041, J616s, J716s, J813, J815).
  * @mtp_palm_size: Whether a tool area alone marks an MTP contact as a palm.
  * @mtp_palm_ids: MTP contact IDs reported as palms until they lift.
+ * @mtp_palm_early: Whether a contact classed as a palm before it touched down
+ *                  as anything else is a palm at any size (J716s).
+ * @mtp_finger_ids: MTP contact IDs that touched down as something other than
+ *                  a palm, until they lift.
  * @mtp_palm_debounce: Whether two consecutive palm classes mark an MTP contact
  *                     as a palm whatever its tool area (apple,palm-debounce).
  * @mtp_palm_classed: MTP contact IDs the controller classed as palms in the
@@ -439,6 +443,8 @@ struct magicmouse_sc {
 	bool mtp_palms;
 	bool mtp_palm_size;
 	DECLARE_BITMAP(mtp_palm_ids, U8_MAX + 1);
+	bool mtp_palm_early;
+	DECLARE_BITMAP(mtp_finger_ids, U8_MAX + 1);
 	bool mtp_palm_debounce;
 	DECLARE_BITMAP(mtp_palm_classed, U8_MAX + 1);
 	bool mtp_palm_large;
@@ -1147,6 +1153,18 @@ static bool magicmouse_haptic_click(struct magicmouse_sc *msc, u32 pressure,
  * as a palm once the controller classes it as one with a tool area no finger
  * reaches, or once its tool area passes palm size, and stays a palm until it
  * lifts. Thumbs stay touches.
+ *
+ * The J716s (M5 Pro) trackpad's palms are smaller. The edge of a hand resting
+ * on the side of the pad while typing has a tool area of 870-1650, inside the
+ * range of its fingers (710-1350) and thumbs (1000-1360), so the floor above
+ * misses most of them, and those that touch down slide up to 12 mm. But the
+ * controller classes them 6 or 7 while they still hover or as they touch
+ * down, and in eight minutes of recordings no finger or thumb was classed
+ * that way then; a thumb resting at the bottom edge was only reclassed (1,
+ * then 12, then 7) after it had been touching for a second.
+ * There, a contact classed as a palm before it touches down as anything else
+ * is a palm whatever its size; one reclassed after that still needs the
+ * floor.
  */
 #define MAGICMOUSE_MTP_PALM_CLASS_MIN		6
 #define MAGICMOUSE_MTP_CLASSED_PALM_TOOL_MAJOR	1400
@@ -1257,6 +1275,7 @@ static void magicmouse_mtp_update_palms(struct magicmouse_sc *msc,
 {
 	DECLARE_BITMAP(palms, U8_MAX + 1);
 	DECLARE_BITMAP(classed, U8_MAX + 1);
+	DECLARE_BITMAP(fingers, U8_MAX + 1);
 	const struct tp_finger *f;
 	bool palm_class;
 	int i, tool;
@@ -1264,6 +1283,7 @@ static void magicmouse_mtp_update_palms(struct magicmouse_sc *msc,
 
 	bitmap_zero(palms, U8_MAX + 1);
 	bitmap_zero(classed, U8_MAX + 1);
+	bitmap_zero(fingers, U8_MAX + 1);
 	for (i = 0; i < count; i++) {
 		f = (const struct tp_finger *)(records + i * sizeof(*f));
 		id = magicmouse_mtp_contact_id(f);
@@ -1297,10 +1317,16 @@ static void magicmouse_mtp_update_palms(struct magicmouse_sc *msc,
 		     tool > MAGICMOUSE_MTP_CLASSED_PALM_TOOL_MAJOR) ||
 		    (msc->mtp_palm_debounce && palm_class &&
 		     test_bit(id, msc->mtp_palm_classed)) ||
+		    (msc->mtp_palm_early && palm_class &&
+		     !test_bit(id, msc->mtp_finger_ids)) ||
 		    test_bit(id, msc->mtp_palm_ids))
 			__set_bit(id, palms);
+		else if (test_bit(id, msc->mtp_finger_ids) ||
+			 magicmouse_mtp_on_surface(msc, f))
+			__set_bit(id, fingers);
 	}
 	bitmap_copy(msc->mtp_palm_ids, palms, U8_MAX + 1);
+	bitmap_copy(msc->mtp_finger_ids, fingers, U8_MAX + 1);
 	bitmap_copy(msc->mtp_palm_classed, classed, U8_MAX + 1);
 }
 
@@ -3474,7 +3500,13 @@ static int magicmouse_probe(struct hid_device *hdev,
 		 * fingers reach a tool area of 2475, so only the class marks its
 		 * palms there.
 		 */
-		msc->mtp_palms = msc->mtp_palm_size ||
+		/*
+		 * The J716s controller classes a palm before it touches down;
+		 * see MAGICMOUSE_MTP_PALM_CLASS_MIN.
+		 */
+		msc->mtp_palm_early = !msc->mtp_c1fe &&
+				      of_machine_is_compatible("apple,j716s");
+		msc->mtp_palms = msc->mtp_palm_size || msc->mtp_palm_early ||
 				 msc->mtp_palm_debounce || msc->mtp_palm_large ||
 				 (!msc->mtp_c1fe &&
 				  of_machine_is_compatible("apple,j616s"));

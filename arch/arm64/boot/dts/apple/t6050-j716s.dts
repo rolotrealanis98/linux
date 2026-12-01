@@ -15,9 +15,13 @@
 
 /dts-v1/;
 
-#include <dt-bindings/leds/common.h>
-/* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router (t6050-max.dtsi) */
+#define T6050_J716S
+/* ADT /arm-io/acio2: the right port's USB4/Thunderbolt router (main's switch) */
 #define T6050_ATC2_USB4_ROUTER
+/* t6050-atc0.dtsi and t6050-j714s-left-usb4.dtsi describe ATC0's and ATC1's PCIe tunnel DARTs */
+#define T6050_ATC0_USB4_ROUTER
+#define T6050_ATC1_USB4_ROUTER
+#include <dt-bindings/leds/common.h>
 #include "t6050-max.dtsi"
 
 / {
@@ -32,6 +36,10 @@
 		bluetooth0 = &n1_beta;
 		/* The loader fills the keyboard layout from the ADT's keyboard node */
 		keyboard = &keyboard;
+		/* the boot loader reserves the SEP firmware and adds its manifests through this alias */
+		sep = &sep;
+		/* The loader finds the boot NOR's NVRAM partition through this alias */
+		nvram = &nvram;
 	};
 
 	chosen {
@@ -45,6 +53,8 @@
 			/* Format properties will be added by the loader */
 			/* Scanned out by the internal DCP, handed off or not. */
 			display = <&dcp>;
+			/* simpledrm reports an eDP connector for the built-in panel */
+			apple,internal-panel;
 			status = "disabled";
 		};
 	};
@@ -69,6 +79,10 @@
 	status = "okay";
 };
 
+/*
+ * The SoC's inventory (t6050-peripherals.dtsi). Everything it declares is disabled; what
+ * follows enables and completes what this board uses, so it comes after the inventory.
+ */
 /* A block t6050-die0.dtsi does not describe yet: the third HPM bus */
 &die0 {
 	/*
@@ -88,6 +102,8 @@
 		#size-cells = <0>;
 	};
 };
+
+#include "t6050-peripherals.dtsi"
 
 /*
  * PCIe port 0: the N1 (Wi-Fi and Bluetooth). Port 1 is the SD reader, not yet
@@ -221,6 +237,7 @@
 		label = "apcie_gp";
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
+		status = "okay";
 		apple,always-on;
 	};
 
@@ -230,6 +247,7 @@
 		label = "fab6_soc";
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
+		status = "okay";
 		apple,always-on;
 	};
 
@@ -240,6 +258,7 @@
 		power-domains = <&ps_apcie_gp>, <&ps_fab6_soc>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
+		status = "okay";
 		apple,always-on;
 		apple,no-auto-pm;
 	};
@@ -251,6 +270,7 @@
 		power-domains = <&ps_apcie_sys_gp>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
+		status = "okay";
 		apple,always-on;
 		apple,no-auto-pm;
 	};
@@ -262,6 +282,7 @@
 		power-domains = <&ps_apcie_phy_sw>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
+		status = "okay";
 		apple,always-on;
 	};
 
@@ -272,6 +293,7 @@
 		power-domains = <&ps_aphy_gp_aus5_a>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
+		status = "okay";
 		apple,always-on;
 		apple,no-auto-pm;
 	};
@@ -279,7 +301,8 @@
 
 /*
  * Type-C, from the ADT:
- *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c (the debug port; t6050-atc0-enable.dtsi, end of file)
+ *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c (the tether, as on the daily; main's
+ *                                                   tree makes it a host port)
  *   ATC1 usb-drd1 left-front hpm1 nub-spmi-a0 0x0a
  *   ATC2 usb-drd2 right      hpm2 nub-spmi-a1 0x0c
  *   MagSafe                  hpm5 nub-spmi-a0 0x08 (not a USB-C connector)
@@ -346,6 +369,18 @@
 			};
 		};
 	};
+
+	/*
+	 * The MagSafe 3 port's PD controller (ADT hpm5 at 0x08, port-type 0x11), as on the
+	 * J714s: no USB data path and no connector node. Its ADT features-supported is <3>
+	 * ("Power In" only), so no liquid detection. Described for the sleep, which puts it in
+	 * system power state S3 before the commit.
+	 */
+	hpm5: usb-pd@8 {
+		compatible = "apple,sn201202x";
+		reg = <0x8 SPMI_USID>;
+		apple,no-liquid-detection;
+	};
 };
 
 &usb_drd1 {
@@ -365,111 +400,56 @@
 };
 
 /*
- * Right port (ATC2), the same chain: the SN201202x hpm2 on nub_spmi_a1,
- * polled, and the connector graph into usb_drd2 and the combo PHY. Only the
- * USB route: dcpext0's DisplayPort route through ATC2 (atc2_xbar, the PHY's
- * DP lane, the connector's DP port) stays off. The addresses, interrupts and
- * power states in t6050-die0.dtsi match this board's ADT (atc-phy2,
- * acio-phy-cpu2, usb-drd2, dart-usb2, pmgr ATC2_*). The boot loader puts
- * hpm2 in S0, parks the PIPE and fills the PHY's tunables.
+ * Right port (ATC2): hpm2 on nub-spmi-a1, with USB and the USB4/Thunderbolt router, as on
+ * the J714s. The inventory's nub-spmi-a1 has the generation 4 bus's three register windows
+ * and IRQ (ADT nub-spmi-a1); the driver polls it and refuses an interrupt, so it takes the
+ * first window only. The boot loader puts hpm2 in S0, parks the PIPE and fills the PHY's
+ * tunables.
  */
 &nub_spmi_a1 {
-	hpm2: usb-pd@c {
-		compatible = "apple,sn201202x";
-		reg = <0xc SPMI_USID>;
-
-		typec2: connector {
-			compatible = "usb-c-connector";
-			label = "USB-C Right";
-			power-role = "dual";
-			data-role = "dual";
-
-			ports {
-				#address-cells = <1>;
-				#size-cells = <0>;
-
-				port@0 {
-					reg = <0>;
-					typec2_hs: endpoint {
-						remote-endpoint = <&usb_drd2_hs>;
-					};
-				};
-
-				port@1 {
-					reg = <1>;
-					typec2_ss: endpoint {
-						remote-endpoint = <&atc2_phy_typec>;
-					};
-				};
-			};
-		};
-	};
-};
-
-&ps_atc2_common {
+	reg = <0x2 0x8a1a8000 0x0 0x4000>;
+	/delete-property/ interrupts;
 	status = "okay";
 };
 
-&ps_atc2_usb_aon {
-	status = "okay";
+#include "t6050-max-atc2.dtsi"
+
+/*
+ * The host DROM: the J716sAP ADT's /arm-io/acio2 thunderbolt-drom (equal to the J714s's,
+ * UID 2); the boot loader replaces it
+ */
+&acio2_nhi {
+	apple,thunderbolt-drom = [fd 02 00 00 00 00 00 00 00 90 19 c3 8c 00 5c 00
+			00 00 00 00 00 00 08 81 82 02 82 00 00 00 08 82
+			92 01 82 00 00 00 03 83 20 08 84 00 00 00 00 00
+			00 08 85 00 00 00 00 00 00 05 86 09 01 00 08 87
+			00 00 00 00 00 00 05 88 09 01 00 05 89 09 01 00
+			05 8a 09 01 00 0e 01 41 70 70 6c 65 2c 20 49 6e
+			63 2e 00 06 02 69 4f 53 00 00 00 00];
 };
 
-&ps_atc2_phymxwrap {
-	status = "okay";
-};
+/*
+ * Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel. The J716sAP ADT's
+ * /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and dart-apciec1 have the J714s's addresses,
+ * interrupts, LSTX pin (79) and tunables, and the same host DROM (UID 1), so the J714s's
+ * description is taken as it is. Only the PHY's CIO80 RX_TOP tunables differ: this board's
+ * atc-phy1 tunable_LN0/LN1_RX_TOP_CIO_DFLT leave the field at 0, as ATC2's do.
+ */
+#include "t6050-j714s-left-usb4.dtsi"
 
-&ps_atc2_usb {
-	status = "okay";
-};
-
-&atc2_phy_mbox {
-	status = "okay";
-};
-
-&atc2_phy {
-	status = "okay";
-
-	port {
-		atc2_phy_typec: endpoint {
-			remote-endpoint = <&typec2_ss>;
-		};
-	};
-};
-
-&usb_drd2 {
-	status = "okay";
-
-	port {
-		usb_drd2_hs: endpoint {
-			remote-endpoint = <&typec2_hs>;
-		};
-	};
-};
-
-&usb_drd2_dart_0 {
-	status = "okay";
-};
-
-&usb_drd2_dart_1 {
-	status = "okay";
-};
-
-/* Audio is not brought up: six sn012776 on i2c1/i2c3 and a cs42l84 on i2c2 */
-&i2c1 {
-	status = "disabled";
-};
-
-&i2c2 {
-	status = "disabled";
+&atc1_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
 };
 
 /*
  * Pin 112 takes an SError when read (as on the J716c), so only the pins a node
- * here names are exposed: 80 (PCIe port 0's PERST#) and 138 (the Touch ID
- * sensor's data-ready line).
+ * here names are exposed: 80 (PCIe port 0's PERST#), 106 and 107 (the speaker
+ * amps' interrupt and shutdown line), 134 and 139 (the jack codec's interrupt
+ * and reset), 138 (the Touch ID sensor's data-ready line, as on the J714s).
  */
 &pinctrl_ap {
-	gpio-reserved-ranges = <0 80>, <81 57>, <139 82>;
+	gpio-reserved-ranges = <0 80>, <81 25>, <108 26>, <135 3>, <140 81>;
 };
 
 /*
@@ -480,18 +460,30 @@
  *
  * Discovery refuses to run once any temperature channel exists, so the
  * shared temperature nodes go (their keys TH0x, TB0T, TCHP and TW0P are
- * discovered anyway), and so does apple,soc-die-keys, whose "SoC die TCMb"
- * channel would also count and fail the probe with -EINVAL. Only the
- * macsmc_soc_die thermal zone is lost; nothing here uses it. The
- * /delete-property/ can go with "hwmon: macsmc: Let discovered temperatures
- * join the SoC die zone".
+ * discovered anyway). apple,soc-die-keys ("TCMb") stays from t6050-die0.dtsi, as on the
+ * J714s: a listed key now marks its discovered channel, and the macsmc_soc_die thermal zone
+ * is the M5 GPU governor's hotspot input.
  */
 #include "hwmon-common.dtsi"
 #include "hwmon-fan-dual.dtsi"
 #include "hwmon-laptop.dtsi"
 
 &smc_hwmon {
-	/delete-property/ apple,soc-die-keys;
+	/* Fan guard keys: see the fan nodes below. */
+	apple,fan-guard-keys = "TCMb", "TVD0", "TVDA", "TVDG", "TVDM", "TVDP", "TVDc";
+	apple,fan-guard-millicelsius = <90000>;
+	/*
+	 * At the guard every fan runs at its maximum (the SMC holds them at
+	 * their minimum under Linux) until the hottest guard key is 10 C
+	 * below the limit. Hand-chosen, like the limit: the SMC and the ADT
+	 * carry no thermal margin the driver can read. 10 C: with both fans
+	 * near their maximum the combined CPU+GPU load held TCMb at or below
+	 * 82 C, so a release at 80 C ends the hold once the load eases; at
+	 * the SMC's minimum speeds the same load took 41 s from a cool start
+	 * to 100 C, so a hold and release cycle lasts tens of seconds, not a
+	 * 2 s watch tick.
+	 */
+	apple,fan-guard-hysteresis-millicelsius = <10000>;
 	/delete-node/ temperature-TH0x;
 	/delete-node/ temperature-TB0T;
 	/delete-node/ temperature-TCHP;
@@ -499,9 +491,15 @@
 
 	/*
 	 * The T6050 SMC spells the fan mode keys F0md/F1md, as on the J775D. The
-	 * SMC drives the fans; as on the J714s, it also accepts a manual speed for
-	 * either from userspace, within the fan's own minimum and maximum, and
-	 * takes the fan back when the target is set to 0.
+	 * SMC drives the fans (the M5 GPU governor sets them through
+	 * macsmc_hwmon_fans_request() as well); userspace may set a target speed
+	 * for either, as on the J714s, and writing 0 hands the fan back. A manual
+	 * fan is not under the SMC's thermal loop, so the driver ends a target
+	 * after fan_lease_s seconds without a rewrite, and runs both fans at
+	 * their maximum whenever the hottest of the guard keys reaches
+	 * apple,fan-guard-millicelsius: the SoC die keys (TCMb, the CPU
+	 * cluster maximum, and the TVD* die sensors). Keys this SMC lacks are
+	 * skipped.
 	 */
 	fan-F0Ac {
 		apple,fan-mode = "F0md";
@@ -597,128 +595,628 @@
 	};
 };
 
-#define T6050_J716S
-/* ADT /arm-io/acio0: the left-back port's USB4/Thunderbolt router (t6050-atc0-enable.dtsi) */
-#define T6050_ATC0_USB4_ROUTER
-/* The left-front port's USB4 router describes ATC1's PCIe tunnel DART (below) */
-#define T6050_ATC1_USB4_ROUTER
-#include "t6050-peripherals.dtsi"
-#include "t6050-media.dtsi"
-
 /*
- * Left-front port (ATC1): the USB4/Thunderbolt router and its PCIe tunnel. The J716sAP ADT's
- * /arm-io/acio1, acio-cpu1, dart-acio1, apciec1 and dart-apciec1 have the J714s's addresses,
- * interrupts, LSTX pin (AOP 79) and tunables, and the same host DROM (UID 1), so the J714s's
- * description is taken as it is, except for the PHY's CIO RX_TOP tunables.
+ * The SEP (ADT sep, dart-sep): its mailbox, and its power domain with the two
+ * fabric parents left to the firmware, which genpd votes on and never turns off.
+ * The boot loader enables the SEP itself through its alias.
  */
-#include "t6050-j714s-left-usb4.dtsi"
-
-/*
- * The router's suppliers, which the J714s and K114s/K114c enable through their ATC2 router
- * include and this board has no other user of: CIO_AUSS's other parent, the CIO reconfig reset
- * (resets = <&cio_reconfig0 1>) and the AOP GPIO controller for the LSTX pin. Only pin 79 of the
- * AOP GPIO controller is exposed.
- */
-&ps_auss {
+&sep_mbox {
 	status = "okay";
 };
 
-&cio_reconfig0 {
-	status = "okay";
-};
-
-&pinctrl_aop {
+&ps_sep {
 	status = "okay";
 };
 
 /*
- * The PHY's CIO RX_TOP tunables are this board's own, not the J714s's: leave them out. The
- * boot loader is to supply this board's; until it does, the PHY driver skips the RX_TOP CIO
- * step, as it does for any CIO tunable that is absent.
+ * Touch ID (ADT spi2/mesa, macOS 27.3): the J714s's Mesa sensor (sensor-id 0x3356,
+ * mesaType 1) at 8 MHz on chip select 0, powered by NUB GPIO 21 (function-mesa_pwr),
+ * data ready on AP GPIO 138. Same wiring as the J714s.
  */
-&atc1_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
+&ps_nub_gpio {
+	status = "okay";
 };
 
-/* Touch ID: the SEP and the Mesa sensor, wired as on the J714s and the J716c */
-#define T6050_TOUCHID_FIRMWARE	"apple/mesacal-j716s.bin", "apple/msrk-j716s.bin"
-#include "t6050-touchid.dtsi"
+&nub_gpio0 {
+	status = "okay";
+};
 
-/* The camera. The loader sets the platform ID from the ADT isp0 sensor-type (0x76). */
+&ps_spi2 {
+	status = "okay";
+};
+
+&spi2 {
+	clocks = <&clkref>;
+	status = "okay";
+
+	mesa: fingerprint@0 {
+		compatible = "apple,mesa-fingerprint";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		spi-cpol;
+		spi-cs-setup-delay-ns = <20>;
+		spi-cs-hold-delay-ns = <20>;
+		enable-gpios = <&nub_gpio0 21 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <138 IRQ_TYPE_EDGE_RISING>;
+		/* Per-device factory data from this Mac's own iBoot system container */
+		firmware-name = "apple/mesacal-j716s.bin", "apple/msrk-j716s.bin";
+	};
+};
+
+&ps_fab8_soc {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+&ps_fab0_piogw {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+/*
+ * The ProRes engine (apr0) and its DART, in the SCODEC power state. Its
+ * parent fab7-soc also feeds the display pipeline, so it is left to the
+ * firmware, as fab0-piogw is.
+ */
+&ps_fab7_soc {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+&ps_scodec {
+	status = "okay";
+};
+
+&apr0_dart {
+	status = "okay";
+};
+
+&apr0 {
+	status = "okay";
+};
+
+/*
+ * Both JPEG engines and their shared DART, under the media fabric that the
+ * video encoder above already enables.
+ */
+&ps_jpg {
+	status = "okay";
+};
+
+&jpeg0_dart {
+	status = "okay";
+};
+
+&jpeg0 {
+	status = "okay";
+};
+
+&jpeg1 {
+	status = "okay";
+};
+
+/* The camera. The loader sets the platform ID from the ADT isp0 sensor-type. */
 #include "t6050-isp.dtsi"
 
-/*
- * The left-back port (ATC0): USB 2/3, hpm0, the USB4/Thunderbolt router and its PCIe and DP
- * tunnels, as on the K boards. The J716s ADT has hpm0, atc-phy0, usb-drd0, acio0, acio-cpu0,
- * dart-acio0, apciec0 and dart-apciec0 at the T6050 addresses (adt-coverage/t6050-j716s.txt).
- */
-#include "t6050-atc0-enable.dtsi"
+/* The GPU and the internal panel, for the boot loader's handoff */
+#include "t6050-j714s-gpu-panel.dtsi"
 
 /*
- * The J716s's atc-phy0 CIO RX_TOP value is not known here (the 14-inch boards have 0x200, the
- * 16-inch K116s and J716c 0x0) and the boot loader does not export it, so it is left out: the PHY
- * driver skips an absent CIO80 tunable, as for this board's ATC1 (#3281).
+ * The left-back port (ATC0): the tether (its controller at the end of this file). Described before the display and sleep, which
+ * refer to its PHY and port controller.
  */
-&atc0_phy {
-	/delete-property/ apple,tunable-lane0-rx-top-cio;
-	/delete-property/ apple,tunable-lane1-rx-top-cio;
+#include "t6050-atc0.dtsi"
+
+/* External displays, on the left-front and right ports */
+#include "t6050-j714s-display.dtsi"
+
+/* The Neural Engine, started only after the boot loader's preload hand-off */
+#include "t6050-j714s-ane.dtsi"
+
+/*
+ * Deep sleep, as described for the J714s: the same SoC blocks, the same port controllers
+ * (hpm1, hpm2, hpm5) and the N1's warm reset with the same SMC key and value (ADT
+ * pci-bridge0 function-warm_reset 'bpli' 0x1000000, read from this machine's macOS 27.3
+ * device tree).
+ */
+#include "t6050-j714s-sleep.dtsi"
+
+/*
+ * The deep sleep's SoC data, as on the J714s, until the boot loader hands it over. The J716s is
+ * the same SoC: the PMGR power, clock, perf and table words, the clusters' CPM writes, the
+ * commit window's register sequences, the PTD, PMU and SPMI values and the DARTs' GAPF slices
+ * are the SoC's. The commit schedule, the SMC's spacings and the coprocessors' firmware values
+ * (AOP and AOP2 endpoint orders, the PMP's SRAM and PTD boot entries, the display calls'
+ * arguments, ANS's wake delay) are macOS's on the J714s and have not been measured on this
+ * machine. Its codec reset (apple,sleep-low-pins) is AP pin 139, as on the J714s. The skipped
+ * pins and wake sources are this machine's ADT values (identical to the J714s's).
+ */
+#include "t6050-j714s-sleep-soc.dtsi"
+#include "t6050-j716s-sleep-adt.dtsi"
+
+/*
+ * No CPM boot writes on the J716s. They are XNU's writes to the clusters' CPM blocks (ADT
+ * cpm-impl-reg, 0x2_1[012]e40000), recorded at macOS boot on the J714s. On a running J716s the
+ * first alone (cluster 0, +0x8000 <- 0) stops the machine within about 10 s, with or without the
+ * clock-gating writes before it (deep-sleep-9 and its bisection). The sleep itself only reads
+ * the CPM counters at +0x8000/+0x8008, and the J714s sleep was recorded with those windows
+ * untrapped (aura sptm_virt_s2r.c: their accesses aren't needed for the sleep).
+ */
+&sleep {
+	/delete-property/ apple,cpm-boot;
 };
 
 /*
- * The right port's USB4/Thunderbolt router (ADT acio2, acio-cpu2, dart-acio2, apciec2,
- * dart-apciec2) and its PCIe tunnel and DP tunnels, as on the K114 boards
- * (t6050-k114-usb.dtsi). The host DROM below is the K114s's: its body (all but the CRC and
- * router UID in bytes 0..8) is the same on K114s, K116s, J714s and J716c, for acio0 and acio2,
- * so it is the T6050 laptops'. No boot loader replaces it on the laptops (no usb4-N-nhi alias).
+ * Sound through the AOP, as on J813 and the J714s: its audio service runs the serializers, the
+ * CS42L84 headphone jack on admac-base-ns TX2/RX2 and the six SN012776 speaker amps
+ * on TX0, their voltage and current sense on RX0 (ADT iop-audio-controller).
+ *
+ * The amps (ADT /arm-io/i2c1/audio-speaker* and /arm-io/i2c3/audio-speaker*) share
+ * one shutdown line, AP pin 107 (function-reset of the first), and one fault
+ * interrupt, pin 106. The ADT's speaker-config gives amp N playback slot N, its
+ * voltage sense in slot 4N and current sense in 4N+2, in the order of the first
+ * amp's speakerN: left woofer 1, right woofer 1, left woofer 2, right woofer 2,
+ * left tweeter, right tweeter. The firmware's speaker frame is 250 BCLKs of 12 MHz
+ * (ADT audio-speaker stream), which the amps' ratio detection rejects.
  */
-#include "t6050-max-atc2-router.dtsi"
-#include "t6050-atc2-dp-tunnel.dtsi"
-
-&acio2_nhi {
-	apple,thunderbolt-drom = [fd 02 00 00 00 00 00 00 00 90 19 c3 8c 00 5c 00
-			00 00 00 00 00 00 08 81 82 02 82 00 00 00 08 82
-			92 01 82 00 00 00 03 83 20 08 84 00 00 00 00 00
-			00 08 85 00 00 00 00 00 00 05 86 09 01 00 08 87
-			00 00 00 00 00 00 05 88 09 01 00 05 89 09 01 00
-			05 8a 09 01 00 0e 01 41 70 70 6c 65 2c 20 49 6e
-			63 2e 00 06 02 69 4f 53 00 00 00 00];
+/ {
+	speaker_sdz: regulator-sn012776-sdz {
+		compatible = "regulator-fixed";
+		regulator-name = "sn012776-sdz";
+		gpios = <&pinctrl_ap 107 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
 };
 
-&ps_atc2_cio {
+&i2c1 {
+	status = "okay";
+
+	speaker_left_woof1: codec@38 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x38>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 1";
+		/* ADT speaker-config row, level 15 (18.5 dBV) as macOS runs it: speakerguardd v2 grants only at the tuning's own operating point */
+		apple,speaker-config = [00 0f 00 02];
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <2>;
+		ti,vmon-slot-no = <0>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_left_woof2: codec@39 {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x39>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Woofer 2";
+		/* ADT speaker-config row, level 15 (18.5 dBV) as macOS runs it: speakerguardd v2 grants only at the tuning's own operating point */
+		apple,speaker-config = [02 0f 08 0a];
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <10>;
+		ti,vmon-slot-no = <8>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_left_tweet: codec@3a {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3a>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left Tweeter";
+		/* ADT speaker-config row, level 15 (18.5 dBV) as macOS runs it: speakerguardd v2 grants only at the tuning's own operating point */
+		apple,speaker-config = [04 0f 10 12];
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <18>;
+		ti,vmon-slot-no = <16>;
+		ti,bclk-ratio = <250>;
+	};
+};
+
+/* The I2C power states have no described parent (SIO), as for i2c1 and i2c2 */
+&ps_i2c3 {
+	/delete-property/ power-domains;
 	status = "okay";
 };
 
-&ps_atc2_cio_pcie {
+&i2c3 {
+	/* The ADT gives i2c1, i2c2 and i2c3 the same clock-ids (4) */
+	clocks = <&clkref>;
+	status = "okay";
+
+	speaker_right_woof1: codec@3b {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3b>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 1";
+		/* ADT speaker-config row, level 15 (18.5 dBV) as macOS runs it: speakerguardd v2 grants only at the tuning's own operating point */
+		apple,speaker-config = [01 0f 04 06];
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <6>;
+		ti,vmon-slot-no = <4>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_woof2: codec@3c {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3c>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Woofer 2";
+		/* ADT speaker-config row, level 15 (18.5 dBV) as macOS runs it: speakerguardd v2 grants only at the tuning's own operating point */
+		apple,speaker-config = [03 0f 0c 0e];
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <14>;
+		ti,vmon-slot-no = <12>;
+		ti,bclk-ratio = <250>;
+	};
+
+	speaker_right_tweet: codec@3d {
+		compatible = "ti,sn012776", "ti,tas2764";
+		reg = <0x3d>;
+		SDZ-supply = <&speaker_sdz>;
+		apple,sdz-group-fail-closed;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right Tweeter";
+		/* ADT speaker-config row, level 15 (18.5 dBV) as macOS runs it: speakerguardd v2 grants only at the tuning's own operating point */
+		apple,speaker-config = [05 0f 14 16];
+		interrupts-extended = <&pinctrl_ap 106 IRQ_TYPE_LEVEL_LOW>;
+		ti,imon-slot-no = <22>;
+		ti,vmon-slot-no = <20>;
+		ti,bclk-ratio = <250>;
+	};
+};
+
+/*
+ * The CS42L84 headphone codec (ADT /arm-io/i2c2/audio-codec-output): its reset line
+ * is AP pin 139, driven high to run the codec, and its interrupt AP pin 134, level
+ * low.
+ */
+&i2c2 {
+	status = "okay";
+
+	jack_codec: codec@4b {
+		compatible = "cirrus,cs42l84";
+		reg = <0x4b>;
+		reset-gpios = <&pinctrl_ap 139 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 134 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Jack";
+	};
+};
+
+/ {
+	sound {
+		compatible = "apple,j716-macaudio", "apple,macaudio";
+		model = "MacBook Pro J716";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		dai-link@0 {
+			reg = <0>;
+			link-name = "Headphone Jack";
+
+			cpu {
+				sound-dai = <&aop_audio 0>;
+			};
+
+			codec {
+				sound-dai = <&jack_codec>;
+			};
+		};
+
+		dai-link@1 {
+			reg = <1>;
+			link-name = "Speaker";
+			/*
+			 * Codecs in ADT speaker-config order, so that macaudio gives them
+			 * playback slots 0-5 as macOS does (left channels in slots 0, 2
+			 * and 4, right in 1, 3 and 5). The idle masks are the ADT
+			 * amp-tx-zd-config rows 0 and 1: left woofer 1 drives zeros in the
+			 * right amps' sense slots, right woofer 1 in the left amps'.
+			 */
+			dai-tdm-idle-mode-0 = "zero";
+			dai-tdm-slot-tx-idle-mask-0 = <0xfff0f0f0>;
+			dai-tdm-idle-mode-1 = "zero";
+			dai-tdm-slot-tx-idle-mask-1 = <0xff0f0f0f>;
+
+			cpu {
+				sound-dai = <&aop_audio 3>;
+			};
+
+			codec {
+				sound-dai = <&speaker_left_woof1>, <&speaker_right_woof1>,
+					    <&speaker_left_woof2>, <&speaker_right_woof2>,
+					    <&speaker_left_tweet>, <&speaker_right_tweet>;
+			};
+		};
+	};
+};
+
+/* The AOP, booted through its setup port, with its sensor and audio services. */
+&aop_mbox {
 	status = "okay";
 };
 
-&ps_atc2_cio_usb {
+&aop_setup_mbox {
 	status = "okay";
 };
 
-&ps_atc2_cio_auss {
+&aop_dart {
 	status = "okay";
 };
 
-&ps_atc2_pcie {
+&aop {
+	status = "okay";
+
+	/*
+	 * The firmware also announces accel (AFK endpoint 0x24) and gyro (0x25). Their
+	 * calibration properties are copied from the ADT by the boot loader (aura, as on
+	 * T6040, T6041 and T8132); without them the sensors stay off.
+	 */
+	aop_accel: accel {
+		compatible = "apple,t6050-aop-accel", "apple,aop-accel";
+		label = "accel-base";
+	};
+
+	aop_gyro: gyro {
+		compatible = "apple,t6050-aop-gyro", "apple,aop-gyro";
+	};
+};
+
+/*
+ * The microphone array: ADT audio-hp-mic, three microphones on leap-s RX0 through the
+ * proxy ADMAC (Linux channel 1, as on J813), captured by the AOP audio service's own card.
+ */
+&admac_base_ns {
 	status = "okay";
 };
 
-&acio2_mbox {
+&admac_ec_proxy {
 	status = "okay";
 };
 
-&acio2 {
-	status = "okay";
-	power-domains = <&ps_atc2_cio>, <&ps_atc2_cio_pcie>,
-			<&ps_atc2_cio_usb>, <&ps_atc2_cio_auss>, <&ps_atc2_pcie>;
-	apple,pcie-tunnel = <&acio2_pcie_tunnel>;
+&aop_audio {
+	apple,chassis-name = "J716";
+	apple,machine-kind = "MacBook Pro";
+	dmas = <&admac_base_ns 4>, <&admac_base_ns 5>,
+	       <&admac_base_ns 0>, <&admac_base_ns 1>,
+	       <&admac_ec_proxy 1>;
+	dma-names = "cout", "cin", "spkr", "sense", "hpai";
 };
 
-/* The LSTX pins of the three routers: 77 (acio0), 79 (acio1) and 81 (acio2) */
-&pinctrl_aop {
-	gpio-reserved-ranges = <0 77>, <78 1>, <80 1>, <82 3>;
+/* The video decoder (ADT avd0, as on the J714c), its DART and power states. */
+&pmgr4 {
+	status = "okay";
+};
+
+/* macOS turns FAB1_SOC on once at boot and never gates it. */
+&ps_fab1_soc {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_avd_sys {
+	status = "okay";
+};
+
+&avd_dart {
+	status = "okay";
+};
+
+&avd {
+	status = "okay";
+};
+
+/*
+ * The video encoder (ADT ave0), its DARTs and the VENC0 power states. Like
+ * FAB1_SOC, macOS sets FAB0_SOC active once at boot and never gates it; the PIO
+ * gateway above it is left to the firmware.
+ */
+&ps_fab1_piogw {
+	apple,firmware-owned;
+	status = "okay";
+};
+
+&ps_fab0_soc {
+	apple,always-on;
+	status = "okay";
+};
+
+&ps_venc0_sys {
+	status = "okay";
+};
+
+&ps_venc0_dma {
+	status = "okay";
+};
+
+&ps_venc0_pipe4 {
+	status = "okay";
+};
+
+&ps_venc0_pipe5 {
+	status = "okay";
+};
+
+&ps_venc0_me0 {
+	status = "okay";
+};
+
+&ps_venc0_me1 {
+	status = "okay";
+};
+
+&ave0_dart {
+	status = "okay";
+};
+
+&ave0_dart1 {
+	status = "okay";
+};
+
+&ave0 {
+	status = "okay";
+};
+
+/*
+ * The internal 16.2-inch mini-LED panel on the die's display engine (dcp), the
+ * boot loader's hand-off target. The dimensions and the 600 nit maximum
+ * brightness are the panel's; the 14-inch panel of t6050-j714s-gpu-panel.dtsi is
+ * replaced. The display driver does not probe without the bandwidth scratch: the
+ * PMC metadata's register block (dispext0 reg[4]), word 5 at +0x20000. The
+ * firmware asks for its clocks by index into apple,clock-ids (ADT disp0
+ * clock-ids 361 and 458, as on the J716c); the loader verifies the identifiers
+ * and fills the rates.
+ */
+/ {
+	dcp_fw_clk361: clock-dcp-firmware-361 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <810000000>;
+		clock-output-names = "dcp_firmware_361";
+	};
+
+	dcp_fw_clk458: clock-dcp-firmware-458 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <521064992>;
+		clock-output-names = "dcp_firmware_458";
+	};
+};
+
+&dcp {
+	apple,dcp-index = <0>;
+	apple,bw-scratch = <&dcpext0_pmc 0 5 0x20000>;
+	apple,clock-ids = <361 458>;
+	clocks = <&dcp_fw_clk361>, <&dcp_fw_clk458>;
+	clock-names = "firmware-0", "firmware-1";
+
+	panel {
+		compatible = "apple,panel-j716", "apple,panel-mini-led", "apple,panel";
+		width-mm = <345>;
+		height-mm = <223>;
+		/delete-property/ adj-height-mm;
+		apple,max-brightness = <600>;
+	};
+};
+
+/*
+ * The boot NOR and its NVRAM partition, for asahi-nvram and asahi-bless. ADT
+ * /arm-io/qspi has one child, spinor (chip select 0), with the children
+ * firmware, anvram and syscfg; anvram is 0x700000, 0xc0000 (12 banks of 64 KiB,
+ * /chosen nvram-bank-count 12, nvram-bank-size 0x10000). Only the partition is
+ * described, single-wire as on the J775D, so spi-nor sends no quad-enable write
+ * at probe. spi-apple-qspi refuses programs and erases until its board row
+ * qualifies the part.
+ */
+&qspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+		spi-rx-bus-width = <1>;
+		spi-tx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			nvram: partition@700000 {
+				label = "nvram";
+				reg = <0x700000 0xc0000>;
+			};
+		};
+	};
+};
+
+/*
+ * The GPU's power states. The group's PMGR (pmgr_gpx) stays disabled and the boot loader
+ * enables it with the GPU hand-off, as for the GPU and its mailboxes; the states under it
+ * are enabled here so that enabling the group is enough.
+ */
+&ps_gpx {
+	apple,always-on;	/* ADT: critical */
+	status = "okay";
+};
+
+&ps_afr {
+	apple,always-on;	/* ADT: critical */
+	status = "okay";
+};
+
+/*
+ * The boot loader's hand-off checks that the GPU's PMGR node holds exactly the four
+ * states gpx, afr, cs and gfx at their ADT registers.
+ */
+&pmgr_gpx {
+	ps_cs: power-controller@108 {
+		compatible = "apple,t6050-pmgr-pwrstate", "apple,t8103-pmgr-pwrstate";
+		reg = <0x108 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "cs";
+		power-domains = <&ps_afr>;
+	};
+};
+
+&ps_gfx {
+	/* The loaded firmware lives across sleep */
+	apple,always-on;
+	status = "okay";
+};
+
+/*
+ * ATC0 (left-back, the MagSafe side; ADT usb-drd0, hpm0 "left-back") carries the
+ * USB tether: a device-mode controller on the PHY state the boot loader's USB
+ * bring-up leaves, high speed only. The combo PHY driver does not take port 0,
+ * so the controller runs as a plain DWC3 without the Apple glue, and its DARTs
+ * and the controller stay on the power state the loader left.
+ */
+&usb0_dart {
+	/delete-property/ power-domains;
+	status = "okay";
+};
+
+&usb0_dart1 {
+	/delete-property/ power-domains;
+	status = "okay";
+};
+
+&usb_drd0 {
+	compatible = "snps,dwc3";
+	reg = <0x2 0xa2280000 0x0 0xcd00>;
+	/delete-property/ reg-names;
+	/delete-property/ power-domains;
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	snps,usb2-gadget-lpm-disable;
+	snps,dis_u2_susphy_quirk;
+	snps,dis_u3_susphy_quirk;
+	snps,dis_enblslpm_quirk;
+	status = "okay";
+};
+
+/*
+ * The watchdog stays on WD1 here. WD1's RESET_EN resets this machine (measured on the J716s:
+ * the s2idle fallback and the self-reverting test boots' watchdog.open_timeout reset through
+ * it); WD2 simple-reconfig through the "reconfig" routing register has not been tried on this
+ * board yet, and the boot's safety net depends on the reset.
+ */
+&wdt {
+	reg = <0x2 0x8836c000 0x0 0x4000>;
+	/delete-property/ reg-names;
 };
 
 /* macOS offers High Power mode on this machine */

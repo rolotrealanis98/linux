@@ -577,6 +577,12 @@
 		multi-touch {
 			apple,power-method = <2>;
 			firmware-name = "apple/tpmtfw-j716s.bin";
+			/*
+			 * The touch state byte (3 make touch, 4 touching, 7 out of range) was read
+			 * on this pad (MTP firmware 6320.86.1): hovering and after-lift records are
+			 * left out. Its palm rule is the driver's J716s one.
+			 */
+			apple,touch-states;
 		};
 
 		keyboard: keyboard {

@@ -1205,6 +1205,15 @@
 	reg = <0x2 0xa2280000 0x0 0xcd00>;
 	/delete-property/ reg-names;
 	/delete-property/ power-domains;
+	/*
+	 * Not main's PHY, reset and role switch (t6050-atc0.dtsi): port 0's PHY stays
+	 * disabled here, and a controller waiting for it never probes.
+	 */
+	/delete-property/ phys;
+	/delete-property/ phy-names;
+	/delete-property/ resets;
+	/delete-property/ usb-role-switch;
+	/delete-property/ role-switch-default-mode;
 	dr_mode = "peripheral";
 	maximum-speed = "high-speed";
 	snps,usb2-gadget-lpm-disable;

@@ -77,13 +77,10 @@ static const struct mfd_cell apple_smc_t6050_devs[] = {
 /*
  * Cells registered only where the device tree describes them: the MFD core would otherwise
  * create an unbound device and warn that it found no node on every SMC without one. The pcIO
- * outputs and the second GPIO bank ('gp' keys) only exist on some SMCs. The pcIO outputs have
- * a name of their own: a board that also describes the 'gP' bank (the J716s) would otherwise
- * register two "macsmc-gpio" devices, and the second fails the SMC's probe. gpio-macsmc binds
- * them by compatible either way.
+ * outputs and the second GPIO bank ('gp' keys) only exist on some SMCs.
  */
 static const struct mfd_cell apple_smc_described_devs[] = {
-	MFD_CELL_OF("macsmc-pcio-gpio", NULL, NULL, 0, 0, "apple,smc-pcio-gpio"),
+	MFD_CELL_OF("macsmc-gpio", NULL, NULL, 0, 0, "apple,smc-pcio-gpio"),
 	MFD_CELL_OF("macsmc-low-gpio", NULL, NULL, 0, 0, "apple,smc-low-gpio"),
 };
 
@@ -95,8 +92,6 @@ static const struct mfd_cell apple_smc_described_devs[] = {
  * "macsmc-gpio" is the PCIO bank's, and the driver binds both by compatible.
  */
 static const struct mfd_cell apple_smc_t6050_described_devs[] = {
-	/* The 'gP' bank, where a board drives one of its lines (the J716s N1's power, gP13) */
-	MFD_CELL_OF("macsmc-gpio", NULL, NULL, 0, 0, "apple,smc-gpio"),
 	MFD_CELL_OF("macsmc-reboot", NULL, NULL, 0, 0, "apple,smc-reboot"),
 	MFD_CELL_OF("macsmc-rtc", NULL, NULL, 0, 0, "apple,smc-rtc"),
 	MFD_CELL_OF("macsmc-gp-gpio", NULL, NULL, 0, 0, "apple,smc-gpio"),

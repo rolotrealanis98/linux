@@ -79,7 +79,7 @@ MODULE_PARM_DESC(fan_lease_s,
 static unsigned int fan_guard_c;
 module_param(fan_guard_c, uint, 0644);
 MODULE_PARM_DESC(fan_guard_c,
-		 "Lower the device tree's fan guard limit to this many degrees Celsius (default 0: the device tree's limit)");
+		 "Lower the device tree's fan guard limit to this many degrees Celsius, above its hysteresis (default 0: the device tree's limit)");
 
 struct macsmc_hwmon_sensor {
 	struct apple_smc_key_info info;
@@ -629,13 +629,16 @@ static bool macsmc_hwmon_fan_user_control(const struct macsmc_hwmon_fan *fan)
 
 /*
  * The guard temperature in millidegrees Celsius: the device tree's limit, or a
- * lower one from fan_guard_c. 0 when the device tree gave none.
+ * lower one from fan_guard_c. 0 when the device tree gave none. A fan_guard_c
+ * at or below the hysteresis is ignored: its release temperature would be at
+ * or below 0 C and a hold would never end.
  */
 static long macsmc_hwmon_guard_limit(const struct macsmc_hwmon *hwmon)
 {
 	long limit = hwmon->fan.guard_limit;
 
-	if (limit && fan_guard_c && fan_guard_c < limit / 1000)
+	if (limit && fan_guard_c && fan_guard_c < limit / 1000 &&
+	    fan_guard_c * 1000L > hwmon->fan.guard_hyst)
 		limit = fan_guard_c * 1000L;
 	return limit;
 }

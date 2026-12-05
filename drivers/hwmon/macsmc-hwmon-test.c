@@ -1203,6 +1203,14 @@ static void macsmc_fan_test_params_clamped(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(&t->hwmon), 70000L);
 	t->hwmon.fan.guard_hyst = 10000;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_release(&t->hwmon), 60000L);
+	/* At or below the hysteresis the release would be at or below 0 C: ignored. */
+	fan_guard_c = 10;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(&t->hwmon), 90000L);
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_release(&t->hwmon), 80000L);
+	fan_guard_c = 5;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_release(&t->hwmon), 80000L);
+	fan_guard_c = 11;
+	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_release(&t->hwmon), 1000L);
 	fan_guard_c = 0;
 	t->hwmon.fan.guard_limit = 0;
 	KUNIT_EXPECT_EQ(test, macsmc_hwmon_guard_limit(&t->hwmon), 0L);

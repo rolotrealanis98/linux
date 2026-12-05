@@ -54,7 +54,8 @@ SMC. The driver has no built-in limit or margin: guard keys without both
 properties, or with none of the keys present, refuse manual control. The
 guard channels show the limit as ``tempX_crit`` and the release temperature
 as ``tempX_crit_hyst``. The module parameter ``fan_guard_c`` (degrees Celsius)
-can lower the limit, never raise it. Without ``apple,fan-guard-keys`` there is
+can lower the limit, never raise it; a value at or below the hysteresis is
+ignored. Without ``apple,fan-guard-keys`` there is
 no temperature guard and only the lease applies.
 
 A kernel thermal policy (the M5 GPU governor) sets the fans through

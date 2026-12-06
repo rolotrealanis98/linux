@@ -440,4 +440,229 @@ static inline void awdl_election(u8 *out, const struct awdl_sync_info *p,
 	put_unaligned_le32(self_metric, out + 15);
 }
 
+/*
+ * AciStartInterface on interface 1, as the probe that worked with Apple
+ * peers built it (airdrop-13: aci-probe.py start --full --seq default
+ * --metric 65, then template --psf minht --mif minht), which is macOS's
+ * startAwdlInterface on a fresh start plus our own channel sequence: the
+ * prefix 02 06 00 00 00, then {le16 tag, le16 length, value} for
+ *   0xfe08 GeneralConfig (3), 0xff05 election (19; self metric at 15),
+ *   0xfe00 (43), 0xfe01 (20): the firmware's defaults (its GetSystemCaps
+ *       reply on interface 1, values cut back to macOS's lengths);
+ *   0xfe02, 0xfe03: the air TLVs the firmware adds to our PSF and MIF;
+ *   0xff04: 71 bytes from the start of the default's value, whatever
+ *       follows it in the reply included (getAwdlDefaultValuesFromDevice
+ *       copies 0x47 bytes);
+ *   0xff12: the default channel sequence (38 bytes), sent explicitly:
+ *       without it a peer ACKs nothing we send (airdrop-11 arm u3).
+ */
+#define AWDL_START_PREFIX_LEN 5
+#define AWDL_TLV_GENERAL 0xfe08
+#define AWDL_TLV_MIF_SYNC 0xfe01
+#define AWDL_TLV_PSF_EXTRA 0xfe02
+#define AWDL_TLV_MIF_EXTRA 0xfe03
+#define AWDL_TLV_SYNC 0xff04
+#define AWDL_TLV_SEQUENCE 0xff12
+#define AWDL_SYNC_COPY 71
+#define AWDL_SEQUENCE_SIZE 38
+
+/*
+ * The air TLVs for 0xfe02/0xfe03 (the probe's "minht" set): a macOS peer
+ * caches us (and sends us unicast) only with HT or VHT capabilities
+ * ("have HTorVHT:0"), and answers ND/IP only with the data path state:
+ *   0x0c data path state, macOS's 47-byte legacy payload: le16 flags
+ *        0x8b03, country (3), le16 social channel map 1, the station's
+ *        BSSID and le16 channel (0 on 6 GHz, as macOS), our AWDL address,
+ *        le16 4, le32 unicast options 0, le16 extension flags 0x0925,
+ *        le16 0, le32 master counter 0, three le32 0;
+ *   0x07 HT capabilities (28): le16 0, the HT capabilities element body
+ *        (0x006f, A-MPDU 0x1f, RX MCS 0-15);
+ *   0x11 the VHT capabilities element in an 802.11 container (14);
+ *   0x15 version: 0xa2 (macOS 27.3), device class 1.
+ */
+#define AWDL_TEMPLATE_SIZE (3 + 47 + 3 + 28 + 3 + 14 + 3 + 2)
+static const u8 awdl_own_vht[AWDL_VHT_IE_SIZE] = {
+	0xbf, 0x0c, 0x76, 0xf0, 0xb1, 0x13, 0xfa, 0xff, 0x00, 0x00, 0xfa, 0xff,
+	0x00, 0x20 };
+
+static inline u8 *awdl_air_tlv(u8 *out, u8 type, u16 length)
+{
+	out[0] = type;
+	put_unaligned_le16(length, out + 1);
+	return out + 3;
+}
+
+static inline size_t awdl_template(u8 *out, const u8 *own, const u8 *bssid,
+				   u16 infra_channel, const u8 *country,
+				   const u8 *vht)
+{
+	u8 *v = out;
+
+	memset(out, 0, AWDL_TEMPLATE_SIZE);
+	v = awdl_air_tlv(v, 0x0c, 47);
+	put_unaligned_le16(0x8b03, v);
+	v[2] = country[0];
+	v[3] = country[1];
+	put_unaligned_le16(1, v + 5);
+	memcpy(v + 7, bssid, ETH_ALEN);
+	put_unaligned_le16(infra_channel, v + 13);
+	memcpy(v + 15, own, ETH_ALEN);
+	put_unaligned_le16(4, v + 21);
+	put_unaligned_le16(0x0925, v + 27);
+	v += 47;
+	v = awdl_air_tlv(v, 0x07, 28);
+	put_unaligned_le16(0x006f, v + 2);
+	v[4] = 0x1f;
+	v[5] = 0xff;
+	v[6] = 0xff;
+	v += 28;
+	v = awdl_air_tlv(v, 0x11, AWDL_VHT_IE_SIZE);
+	memcpy(v, vht, AWDL_VHT_IE_SIZE);
+	v += AWDL_VHT_IE_SIZE;
+	v = awdl_air_tlv(v, 0x15, 2);
+	v[0] = 0xa2;
+	v[1] = 0x01;
+	return v + 2 - out;
+}
+
+/*
+ * Find TLV @tag in a GetSystemCaps reply (@caps, @size bytes, {le16 tag,
+ * le16 length, value} back to back): the value's offset and length, or
+ * -1. The first one wins.
+ */
+static inline int awdl_caps_find(const u8 *caps, size_t size, u16 tag,
+				 u16 *length)
+{
+	size_t pos = 0;
+
+	while (pos + 4 <= size) {
+		u16 t = get_unaligned_le16(caps + pos);
+		u16 n = get_unaligned_le16(caps + pos + 2);
+
+		if (n > size - pos - 4)
+			break;
+		if (t == tag) {
+			*length = n;
+			return pos + 4;
+		}
+		pos += 4 + n;
+	}
+	return -1;
+}
+
+static inline u8 *awdl_put_tlv(u8 *out, u16 tag, const u8 *value, u16 length)
+{
+	put_unaligned_le16(tag, out);
+	put_unaligned_le16(length, out + 2);
+	memcpy(out + 4, value, length);
+	return out + 4 + length;
+}
+
+#define AWDL_START_MAX                                                       \
+	(AWDL_START_PREFIX_LEN + 4 + 3 + 4 + AWDL_ELECTION_SIZE + 4 +         \
+	 AWDL_ELECTION_EXTRA_SIZE + 4 + 20 + 2 * (4 + AWDL_TEMPLATE_SIZE) + 4 + \
+	 AWDL_SYNC_COPY + 4 + AWDL_SEQUENCE_SIZE)
+
+/*
+ * Build the start payload into @out (AWDL_START_MAX bytes) from the
+ * firmware's defaults (@caps, @size) and the template (@tpl, @tpl_len).
+ * Returns its length, or 0 when the defaults lack a TLV it needs.
+ */
+static inline size_t awdl_start_payload(u8 *out, const u8 *caps, size_t size,
+					u32 self_metric, const u8 *tpl,
+					size_t tpl_len)
+{
+	static const struct {
+		u16 tag, length;
+	} copy[] = {
+		{ AWDL_TLV_GENERAL, 3 },
+		{ AWDL_TLV_ELECTION, AWDL_ELECTION_SIZE },
+		{ AWDL_TLV_ELECTION_EXTRA, AWDL_ELECTION_EXTRA_SIZE },
+		{ AWDL_TLV_MIF_SYNC, 20 },
+	};
+	static const u8 prefix[AWDL_START_PREFIX_LEN] = { 0x02, 0x06 };
+	u8 sync[AWDL_SYNC_COPY] = {};
+	u8 *p = out;
+	u16 length;
+	int at;
+
+	memcpy(p, prefix, sizeof(prefix));
+	p += sizeof(prefix);
+	for (unsigned int i = 0; i < ARRAY_SIZE(copy); i++) {
+		u8 value[AWDL_ELECTION_EXTRA_SIZE];
+
+		at = awdl_caps_find(caps, size, copy[i].tag, &length);
+		if (at < 0 || length < copy[i].length)
+			return 0;
+		memcpy(value, caps + at, copy[i].length);
+		if (copy[i].tag == AWDL_TLV_ELECTION)
+			put_unaligned_le32(self_metric, value + 15);
+		p = awdl_put_tlv(p, copy[i].tag, value, copy[i].length);
+	}
+	p = awdl_put_tlv(p, AWDL_TLV_PSF_EXTRA, tpl, tpl_len);
+	p = awdl_put_tlv(p, AWDL_TLV_MIF_EXTRA, tpl, tpl_len);
+	at = awdl_caps_find(caps, size, AWDL_TLV_SYNC, &length);
+	if (at < 0)
+		return 0;
+	memcpy(sync, caps + at, min_t(size_t, AWDL_SYNC_COPY, size - at));
+	p = awdl_put_tlv(p, AWDL_TLV_SYNC, sync, AWDL_SYNC_COPY);
+	at = awdl_caps_find(caps, size, AWDL_TLV_SEQUENCE, &length);
+	if (at < 0 || length < AWDL_SEQUENCE_SIZE)
+		return 0;
+	p = awdl_put_tlv(p, AWDL_TLV_SEQUENCE, caps + at, AWDL_SEQUENCE_SIZE);
+	return p - out;
+}
+
+/*
+ * The control API (generic netlink family "centauri_awdl", version 1; the
+ * contract userspace codes against is
+ * bench/airdrop/integration/KERNEL-API.md). Every command needs
+ * CAP_NET_ADMIN.
+ */
+#define AWDL_GENL_NAME "centauri_awdl"
+#define AWDL_GENL_VERSION 1
+#define AWDL_GENL_MCGRP "events"
+enum {
+	AWDL_NL_CMD_UNSPEC,
+	AWDL_NL_CMD_START,
+	AWDL_NL_CMD_STOP,
+	AWDL_NL_CMD_GET_STATE,
+	AWDL_NL_CMD_GET_PEERS,
+	AWDL_NL_CMD_EVENT,
+};
+enum {
+	AWDL_NL_ATTR_UNSPEC,
+	AWDL_NL_ATTR_MAC,
+	AWDL_NL_ATTR_IFINDEX,
+	AWDL_NL_ATTR_IFNAME,
+	AWDL_NL_ATTR_RUNNING,
+	AWDL_NL_ATTR_REASON,
+	AWDL_NL_ATTR_MASTER,
+	AWDL_NL_ATTR_PARENT,
+	AWDL_NL_ATTR_SYNCED,
+	AWDL_NL_ATTR_CHANNEL,
+	AWDL_NL_ATTR_RINGS_FREE,
+	AWDL_NL_ATTR_PEERS,
+	__AWDL_NL_ATTR_MAX,
+};
+#define AWDL_NL_ATTR_MAX (__AWDL_NL_ATTR_MAX - 1)
+enum {
+	AWDL_NL_PEER_UNSPEC,
+	AWDL_NL_PEER_MAC,
+	AWDL_NL_PEER_AGE_MS,
+	AWDL_NL_PEER_RSSI,
+	AWDL_NL_PEER_FRAMES,
+	AWDL_NL_PEER_MASTER,
+	AWDL_NL_PEER_DISTANCE,
+	AWDL_NL_PEER_LINK,
+};
+/* AWDL_NL_ATTR_REASON: why AWDL stopped (or started) */
+enum {
+	AWDL_REASON_REQUEST,
+	AWDL_REASON_WLAN_DOWN,
+	AWDL_REASON_SUSPEND,
+	AWDL_REASON_RESTART,
+	AWDL_REASON_RECONFIGURE,
+};
+
 #endif

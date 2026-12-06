@@ -1769,8 +1769,10 @@ static int __init centauri_t6050_init(void)
 	}
 	cen_debugfs = debugfs_create_dir("centauri", NULL);
 	centauri_t6050_crashlog_init(cen_debugfs);
+	centauri_t6050_awdl_init();
 	ret = pci_register_driver(&centauri_t6050_driver);
 	if (ret) {
+		centauri_t6050_awdl_exit();
 		unregister_reboot_notifier(&cen_reboot_nb);
 		destroy_workqueue(cen_rewake_wq);
 		debugfs_remove_recursive(cen_debugfs);
@@ -1788,6 +1790,7 @@ static void __exit centauri_t6050_exit(void)
 	/* Drain before unregister: no worker can race callback data destruction. */
 	centauri_t6050_stop_recovery();
 	pci_unregister_driver(&centauri_t6050_driver);
+	centauri_t6050_awdl_exit();
 	/* Drains a pending rewake before the module's code goes */
 	destroy_workqueue(cen_rewake_wq);
 	debugfs_remove_recursive(cen_debugfs);

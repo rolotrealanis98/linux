@@ -119,7 +119,15 @@ void centauri_t6050_wifi_pm_complete(struct centauri_t6050 *c);
 int centauri_t6050_wifi_suspend(struct centauri_t6050 *c);
 int centauri_t6050_wifi_resume(struct centauri_t6050 *c);
 bool centauri_t6050_wifi_copy_scratch(struct centauri_t6050 *c, void *dst, size_t size);
+void centauri_t6050_awdl_init(void);
+void centauri_t6050_awdl_exit(void);
 #else
+static inline void centauri_t6050_awdl_init(void)
+{
+}
+static inline void centauri_t6050_awdl_exit(void)
+{
+}
 static inline irqreturn_t centauri_t6050_alpha_irq(int irq, void *data)
 {
 	return IRQ_HANDLED;

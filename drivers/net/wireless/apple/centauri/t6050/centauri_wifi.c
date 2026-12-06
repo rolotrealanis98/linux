@@ -244,16 +244,26 @@ struct awdl_peer {
  * awdl_work moves it on. NEED: a frame or debugfs asked for it; OPENING:
  * AwdlOpenLink sent; UP: the firmware reported it open (or said nothing for
  * AWDL_LINK_WAIT); READY: the peer's TX ring is open; FAILED: refused, again
- * after AWDL_LINK_RETRY; CLOSE: debugfs asked to close it.
+ * after AWDL_LINK_RETRY; CLOSE: debugfs asked to close it; RECYCLE: its ring
+ * is taken from the peer in @old (link closed, ring closed) for the peer in
+ * @mac (zero: debugfs "free", the ring is only freed).
  */
 enum { AWDL_LINK_NONE, AWDL_LINK_NEED, AWDL_LINK_OPENING, AWDL_LINK_UP,
-       AWDL_LINK_READY, AWDL_LINK_FAILED, AWDL_LINK_CLOSE };
+       AWDL_LINK_READY, AWDL_LINK_FAILED, AWDL_LINK_CLOSE, AWDL_LINK_RECYCLE };
 #define AWDL_LINK_PENDING 32
 #define AWDL_LINK_WAIT (2 * HZ)
 #define AWDL_LINK_RETRY (10 * HZ)
+/*
+ * A peer's ring is taken for another peer only after it carried nothing for
+ * this long and has no frame in flight. Apple peers take a new AWDL address
+ * each time their AWDL starts (the Studio: every few minutes, airdrop-13),
+ * and each address bound one of the 7 rings until the N1 restarted.
+ */
+#define AWDL_RING_IDLE (30 * HZ)
 struct awdl_link {
 	u8 state;
 	u8 mac[ETH_ALEN];
+	u8 old[ETH_ALEN];
 	unsigned long at;
 	/* Frames waiting for the link */
 	struct sk_buff_head pending;
@@ -267,6 +277,8 @@ struct awdl_tr {
 	bool busy[AWDL_TR_BUFFERS];
 	u16 length[AWDL_TR_BUFFERS];
 	u32 submitted, completed, failed, dropped;
+	/* The last frame posted, or the open */
+	unsigned long used;
 };
 
 /*
@@ -1450,6 +1462,7 @@ static bool awdl_tr_post(struct centauri_t6050_wifi *wifi, unsigned int i,
 	tr->busy[buffer] = true;
 	tr->length[buffer] = length;
 	tr->submitted++;
+	tr->used = jiffies;
 	dma_wmb();
 	index_write(wifi, 3, id, next);
 	dma_wmb();
@@ -1472,7 +1485,9 @@ static int awdl_tr_open(struct centauri_t6050_wifi *wifi, unsigned int i,
 	if (ret)
 		return ret;
 	if (wifi->data_rings_open & BIT(AWDL_TR_BIT(i)))
-		return 0;
+		/* Still bound to another peer (a recycle that failed) */
+		return mac && !ether_addr_equal(wifi->awdl_tr[i].mac, mac) ?
+			       -EADDRINUSE : 0;
 	if (mac)
 		awdl_ring_client(client, clamp(READ_ONCE(awdl_ring_ac), 0, 3),
 				 mac);
@@ -1483,12 +1498,56 @@ static int awdl_tr_open(struct centauri_t6050_wifi *wifi, unsigned int i,
 	spin_lock_bh(&wifi->data_tx_lock);
 	memset(&wifi->awdl_tr[i], 0, sizeof(wifi->awdl_tr[i]));
 	memcpy(wifi->awdl_tr[i].mac, client + 4, ETH_ALEN);
+	wifi->awdl_tr[i].used = jiffies;
 	spin_unlock_bh(&wifi->data_tx_lock);
 	ret = data_ring_open_client(wifi, AWDL_TR_FIRST + i, client);
 	dev_info(&wifi->control->pdev->dev,
 		 "AWDL TX ring %u (%pM, TID %u AC %u, completion ring %u): %d\n",
 		 AWDL_TR_FIRST + i, client + 4, client[2], client[3],
 		 AWDL_TX_CR, ret);
+	return ret;
+}
+
+/*
+ * awdl: close peer TX ring @i, so that it can be opened again for another
+ * peer: macOS's AirshipDataTxTransferRing::closeRing (send_tr_close_message,
+ * AirshipDK 0x180314564): main-ring message type 3, le16 ring id, 4 bytes,
+ * acknowledged like the open (datapath/ring-close.md). The completion ring
+ * stays open. Caller holds wifi->lock; the ring has nothing in flight.
+ */
+static int awdl_tr_close(struct centauri_t6050_wifi *wifi, unsigned int i)
+{
+	u8 message[4] = { 3 };
+	u8 mac[ETH_ALEN];
+	int ret;
+
+	if (!(wifi->data_rings_open & BIT(AWDL_TR_BIT(i))))
+		return 0;
+	if (readl(wifi->a.bar + 8) != 2)
+		return -EIO;
+	/* As the open: not while a scan or connect owns the main ring */
+	if (wifi->connecting || wifi->scan_request)
+		return -EBUSY;
+	/* No more posts: the ring leaves data_rings_open first */
+	spin_lock_bh(&wifi->data_tx_lock);
+	WRITE_ONCE(wifi->data_rings_open,
+		   wifi->data_rings_open & ~BIT(AWDL_TR_BIT(i)));
+	ether_addr_copy(mac, wifi->awdl_tr[i].mac);
+	spin_unlock_bh(&wifi->data_tx_lock);
+	put_unaligned_le16(AWDL_TR_FIRST + i, message + 2);
+	ret = alpha_message(wifi, message, sizeof(message));
+	if (ret == -EBUSY || ret == -ENOSPC) {
+		/* Never sent: the ring is still open, bound to its peer */
+		spin_lock_bh(&wifi->data_tx_lock);
+		WRITE_ONCE(wifi->data_rings_open,
+			   wifi->data_rings_open | BIT(AWDL_TR_BIT(i)));
+		spin_unlock_bh(&wifi->data_tx_lock);
+		return -EBUSY;
+	}
+	if (!ret && readl(wifi->a.bar + 8) != 2)
+		ret = -EIO;
+	dev_info(&wifi->control->pdev->dev, "AWDL TX ring %u (%pM) closed: %d\n",
+		 AWDL_TR_FIRST + i, mac, ret);
 	return ret;
 }
 
@@ -1833,15 +1892,45 @@ static int awdl_link_find(struct centauri_t6050_wifi *wifi, const u8 *mac)
 	return -1;
 }
 
+static void awdl_link_set(struct centauri_t6050_wifi *wifi, unsigned int i,
+			  u8 state, const u8 *mac);
+
+/*
+ * awdl: whether ring @i (open, its link idle or gone) may be taken from its
+ * peer: nothing posted for AWDL_RING_IDLE, no frame in flight or waiting.
+ * data_tx_lock.
+ */
+static bool awdl_ring_idle(struct centauri_t6050_wifi *wifi, unsigned int i,
+			   bool now)
+{
+	const struct awdl_tr *tr = &wifi->awdl_tr[i];
+	const struct awdl_link *link = &wifi->awdl_link[i];
+
+	if (link->state != AWDL_LINK_NONE && link->state != AWDL_LINK_READY &&
+	    link->state != AWDL_LINK_FAILED)
+		return false;
+	if (!skb_queue_empty(&link->pending) ||
+	    (!now && time_before(jiffies, tr->used + AWDL_RING_IDLE)))
+		return false;
+	for (unsigned int b = 0; b < AWDL_TR_BUFFERS; b++)
+		if (tr->busy[b])
+			return false;
+	return true;
+}
+
 /*
  * awdl: the unicast ring for @mac: its link's, else the ring still bound to
- * it from an earlier link, else one not opened yet (a ring stays bound to
- * its peer until the firmware restarts). -1 when all are taken.
+ * it from an earlier link, else one not opened yet, else the open ring idle
+ * longest (awdl_ring_idle()) when @recycle, which awdl_work then closes and
+ * opens again for @mac (RECYCLE; its link is set here). A slot whose link
+ * failed with its ring closed counts as free after AWDL_LINK_RETRY. -1 when
+ * none is free.
  */
-static int awdl_link_slot(struct centauri_t6050_wifi *wifi, const u8 *mac)
+static int awdl_link_slot(struct centauri_t6050_wifi *wifi, const u8 *mac,
+			  bool recycle)
 {
 	u32 open = READ_ONCE(wifi->data_rings_open);
-	int i = awdl_link_find(wifi, mac);
+	int i = awdl_link_find(wifi, mac), oldest = -1;
 
 	if (i > 0)
 		return i;
@@ -1851,10 +1940,24 @@ static int awdl_link_slot(struct centauri_t6050_wifi *wifi, const u8 *mac)
 		    ether_addr_equal(wifi->awdl_tr[i].mac, mac))
 			return i;
 	for (i = 1; i < AWDL_TR_COUNT; i++)
-		if (wifi->awdl_link[i].state == AWDL_LINK_NONE &&
-		    !(open & BIT(AWDL_TR_BIT(i))))
+		if (!(open & BIT(AWDL_TR_BIT(i))) &&
+		    (wifi->awdl_link[i].state == AWDL_LINK_NONE ||
+		     (wifi->awdl_link[i].state == AWDL_LINK_FAILED &&
+		      time_after(jiffies, wifi->awdl_link[i].at + AWDL_LINK_RETRY))))
 			return i;
-	return -1;
+	for (i = 1; recycle && i < AWDL_TR_COUNT; i++)
+		if ((open & BIT(AWDL_TR_BIT(i))) && awdl_ring_idle(wifi, i, false) &&
+		    (oldest < 0 || time_before(wifi->awdl_tr[i].used,
+					       wifi->awdl_tr[oldest].used)))
+			oldest = i;
+	if (oldest > 0) {
+		struct awdl_link *link = &wifi->awdl_link[oldest];
+
+		ether_addr_copy(link->old, wifi->awdl_tr[oldest].mac);
+		awdl_link_set(wifi, oldest, AWDL_LINK_RECYCLE, mac);
+		mod_delayed_work(system_percpu_wq, &wifi->awdl_work, 0);
+	}
+	return oldest;
 }
 
 /* awdl: take link @i to @state, dropping its waiting frames. data_tx_lock. */
@@ -1899,7 +2002,8 @@ static void awdl_link_event(struct centauri_t6050_wifi *wifi, const u8 *event,
 		awdl_link_set(wifi, i, status ? AWDL_LINK_FAILED : AWDL_LINK_UP,
 			      NULL);
 	else if (i < 0 && !status && !op) {
-		i = awdl_link_slot(wifi, mac);
+		/* Never takes a ring from another peer */
+		i = awdl_link_slot(wifi, mac, false);
 		if (i > 0)
 			awdl_link_set(wifi, i, AWDL_LINK_UP, mac);
 	}
@@ -4911,7 +5015,7 @@ static bool awdl_unicast(struct centauri_t6050_wifi *wifi, struct sk_buff *skb,
 {
 	const u8 *mac = skb->data;
 	struct awdl_link *link;
-	int i = awdl_link_slot(wifi, mac);
+	int i = awdl_link_slot(wifi, mac, true);
 
 	if (i < 0)
 		return false;
@@ -5248,6 +5352,34 @@ static bool awdl_links_run(struct centauri_t6050_wifi *wifi)
 			}
 			spin_unlock_bh(&wifi->data_tx_lock);
 			break;
+		case AWDL_LINK_RECYCLE: {
+			u8 old[ETH_ALEN];
+
+			spin_lock_bh(&wifi->data_tx_lock);
+			ether_addr_copy(old, link->old);
+			spin_unlock_bh(&wifi->data_tx_lock);
+			mutex_lock(&wifi->lock);
+			/* The old peer's firmware link first (a refusal is fine) */
+			awdl_link_command(wifi, old, true);
+			ret = wifi->awdl_started ? awdl_tr_close(wifi, i) : -ENETDOWN;
+			mutex_unlock(&wifi->lock);
+			spin_lock_bh(&wifi->data_tx_lock);
+			if (link->state == AWDL_LINK_RECYCLE &&
+			    ether_addr_equal(link->mac, mac) && ret == -EBUSY) {
+				waiting = true;	/* a scan or connect: again shortly */
+			} else if (link->state == AWDL_LINK_RECYCLE &&
+				   ether_addr_equal(link->mac, mac)) {
+				if (ret)
+					awdl_link_set(wifi, i, AWDL_LINK_FAILED, NULL);
+				else if (is_zero_ether_addr(mac))
+					awdl_link_set(wifi, i, AWDL_LINK_NONE, NULL);
+				else
+					link->state = AWDL_LINK_NEED;
+			}
+			waiting |= link->state == AWDL_LINK_NEED;
+			spin_unlock_bh(&wifi->data_tx_lock);
+			break;
+		}
 		default:
 			break;
 		}
@@ -5530,7 +5662,7 @@ static int awdl_show(struct seq_file *s, void *unused)
 	for (unsigned int i = 1; i < AWDL_TR_COUNT; i++) {
 		static const char *const names[] = { "none", "need", "opening",
 						     "up", "ready", "failed",
-						     "close" };
+						     "close", "recycle" };
 		u8 state, mac[ETH_ALEN];
 		unsigned int pending;
 
@@ -5597,6 +5729,7 @@ static int awdl_open_file(struct inode *inode, struct file *file)
  * debugfs awdl, write: "destroy" stops AWDL and removes awdl0; "link MAC"
  * opens a firmware link (and then a TX ring) to a peer before any frame
  * asks for it; "unlink MAC" closes one (its ring stays bound to the peer);
+ * "free MAC" closes the link and the ring bound to MAC (airdrop-13);
  * "sync MAC" makes awdl_sync follow that peer while it is heard, "sync
  * auto" goes back to the election.
  */
@@ -5627,6 +5760,29 @@ static ssize_t awdl_write(struct file *file, const char __user *ubuf,
 		wifi->awdl_sync_count = 0;
 		mutex_unlock(&wifi->lock);
 		mod_delayed_work(system_percpu_wq, &wifi->awdl_work, 0);
+	} else if (str_has_prefix(line, "free ")) {
+		/* airdrop-13: close the link and the ring bound to MAC, so the ring is free again */
+		u8 mac[ETH_ALEN];
+		int i, found = -1;
+
+		if (!mac_pton(strim(line + 5), mac) || !is_valid_ether_addr(mac) ||
+		    READ_ONCE(awdl) < AWDL_TX_UC)
+			return -EINVAL;
+		spin_lock_bh(&wifi->data_tx_lock);
+		for (i = 1; i < AWDL_TR_COUNT; i++)
+			if ((READ_ONCE(wifi->data_rings_open) & BIT(AWDL_TR_BIT(i))) &&
+			    ether_addr_equal(wifi->awdl_tr[i].mac, mac) &&
+			    awdl_ring_idle(wifi, i, true))
+				found = i;
+		if (found > 0) {
+			ether_addr_copy(wifi->awdl_link[found].old, mac);
+			awdl_link_set(wifi, found, AWDL_LINK_RECYCLE,
+				      (const u8[ETH_ALEN]){});
+		}
+		spin_unlock_bh(&wifi->data_tx_lock);
+		if (found < 0)
+			return -ENOENT;
+		mod_delayed_work(system_percpu_wq, &wifi->awdl_work, 0);
 	} else if (str_has_prefix(line, "link ") ||
 		   str_has_prefix(line, "unlink ")) {
 		bool close = line[0] == 'u';
@@ -5637,7 +5793,8 @@ static ssize_t awdl_write(struct file *file, const char __user *ubuf,
 		    !is_valid_ether_addr(mac) || READ_ONCE(awdl) < AWDL_TX_UC)
 			return -EINVAL;
 		spin_lock_bh(&wifi->data_tx_lock);
-		i = close ? awdl_link_find(wifi, mac) : awdl_link_slot(wifi, mac);
+		i = close ? awdl_link_find(wifi, mac) :
+			    awdl_link_slot(wifi, mac, true);
 		if (i > 0 && !close && (wifi->awdl_link[i].state == AWDL_LINK_NONE ||
 					wifi->awdl_link[i].state == AWDL_LINK_FAILED))
 			awdl_link_set(wifi, i, AWDL_LINK_NEED, mac);

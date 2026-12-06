@@ -119,6 +119,45 @@ static inline void awdl_ring_client(u8 *client, unsigned int ac, const u8 *mac)
 		memset(client + 4, 0, ETH_ALEN);
 }
 
+/*
+ * The firmware's TX status, byte 12 of a data TX completion entry (the
+ * entry's +12 word starts the completion descriptor macOS keeps:
+ * AirshipDataPacket::getTxCompletionDescriptor(), status at its byte 0).
+ * mapFwTxStatusToHostTxStatus() (WLANACIAdapter, table at 0x180a29328)
+ * turns it into the host status; IO80211's stringFromTxStatus() names the
+ * error that goes with it. 0, 1 and 0x83 are success.
+ */
+static inline bool fw_tx_status_ok(u8 status)
+{
+	return status == 0 || status == 1 || status == 0x83;
+}
+
+static inline const char *fw_tx_status_name(u8 status)
+{
+	switch (status) {
+	case 0x00:
+	case 0x01:
+	case 0x83:
+		return "ok";
+	case 0x02:
+	case 0x43:
+	case 0x84:
+		return "no-ack";
+	case 0x44:
+		return "max-retries";
+	case 0x45:
+	case 0x46:
+	case 0x85:
+		return "expired";
+	case 0x03:
+	case 0x42:
+	case 0x86:
+		return "dropped";
+	default:
+		return "unknown";
+	}
+}
+
 /* ACI commands and events on interface 1 (group 5 = AWDL). */
 #define AWDL_CMD_OPEN_LINK 0x50000
 #define AWDL_CMD_CLOSE_LINK 0x50001

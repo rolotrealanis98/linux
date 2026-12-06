@@ -160,6 +160,8 @@ MODULE_PARM_DESC(awdl,
 #define AWDL_TR_OFFSET 0x560000
 #define AWDL_TR_SPAN 0x10000
 #define AWDL_TR_BIT(i) (8 + (i))
+/* Failed AWDL TX completions logged whole, per awdl0 */
+#define AWDL_TX_FAILED_LOG 16
 #define AWDL_TX_BUFFER (DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE)
 static_assert(AWDL_TX_CR_OFFSET >= AWDL_RX_OFFSET + DATA_RX_SLOTS * 32);
 static_assert(AWDL_TX_CR_OFFSET + DATA_TX_SLOTS * 32 <= TR_BASE);
@@ -405,6 +407,9 @@ struct centauri_t6050_wifi {
 	/* awdl: AWDL's TX rings (data_tx_lock) and their completion ring. */
 	struct awdl_tr awdl_tr[AWDL_TR_COUNT];
 	u32 awdl_tx_bad;
+	/* Frames completed per firmware TX status; failures logged */
+	u32 awdl_tx_status[256];
+	u32 awdl_tx_failed_logged;
 	/*
 	 * awdl: awdl0. Created and removed under awdl_mutex, which comes
 	 * before RTNL and wifi->lock; published under data_rx_lock, which
@@ -1176,7 +1181,7 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer)
 				unsigned int slot = (first + i) % DATA_TX_SLOTS;
 
 				wifi->data_tx_completed++;
-				if (status == 0 || status == 0x83) {
+				if (fw_tx_status_ok(status)) {
 					wifi->netdev->stats.tx_packets++;
 					wifi->netdev->stats.tx_bytes +=
 						wifi->data_tx_length[slot];
@@ -1313,8 +1318,18 @@ static void awdl_tx_reap(struct centauri_t6050_wifi *wifi)
 				continue;
 			tr->busy[buffer] = false;
 			tr->completed++;
-			if (status != 0 && status != 0x83)
+			if (!fw_tx_status_ok(status))
 				tr->failed++;
+		}
+		wifi->awdl_tx_status[status] += count;
+		/* The whole entry of the first failures, for the decode */
+		if (!fw_tx_status_ok(status) &&
+		    wifi->awdl_tx_failed_logged < AWDL_TX_FAILED_LOG) {
+			wifi->awdl_tx_failed_logged++;
+			dev_info(&wifi->control->pdev->dev,
+				 "AWDL TX ring %u %pM: %u frame(s) failed, status %#04x (%s): %32ph\n",
+				 ring, tr->mac, count, status,
+				 fw_tx_status_name(status), entry);
 		}
 		tail = (tail + 1) % DATA_TX_SLOTS;
 		completed = true;
@@ -4956,11 +4971,16 @@ static int awdl_create(struct centauri_t6050_wifi *wifi, const u8 *addr)
 	if (READ_ONCE(wifi->stopping) || wifi->awdl_dev)
 		goto out;
 	ret = -ENOMEM;
-	dev = alloc_etherdev(sizeof(struct centauri_t6050_wifi *));
+	/*
+	 * A name the driver chose (NET_NAME_USER), as cfg80211 gives a
+	 * wdev's: udev's NamePolicy then leaves it alone instead of renaming
+	 * an enumerated awdl0 after its PCI path (enp1s0f0).
+	 */
+	dev = alloc_netdev(sizeof(struct centauri_t6050_wifi *), "awdl%d",
+			   NET_NAME_USER, ether_setup);
 	if (!dev)
 		goto out;
 	*(struct centauri_t6050_wifi **)netdev_priv(dev) = wifi;
-	strscpy(dev->name, "awdl%d", IFNAMSIZ);
 	dev->netdev_ops = &awdl_netdev_ops;
 	eth_hw_addr_set(dev, addr);
 	dev->min_mtu = 1280;
@@ -4977,6 +4997,10 @@ static int awdl_create(struct centauri_t6050_wifi *wifi, const u8 *addr)
 		goto out;
 	}
 	mutex_lock(&wifi->lock);
+	spin_lock_bh(&wifi->data_tx_lock);
+	memset(wifi->awdl_tx_status, 0, sizeof(wifi->awdl_tx_status));
+	wifi->awdl_tx_failed_logged = 0;
+	spin_unlock_bh(&wifi->data_tx_lock);
 	spin_lock_bh(&wifi->data_rx_lock);
 	WRITE_ONCE(wifi->awdl_dev, dev);
 	spin_unlock_bh(&wifi->data_rx_lock);
@@ -5189,6 +5213,16 @@ static int awdl_show(struct seq_file *s, void *unused)
 			   dropped);
 	}
 	seq_printf(s, "tx completions refused %u\n", wifi->awdl_tx_bad);
+	for (unsigned int i = 0; i < ARRAY_SIZE(wifi->awdl_tx_status); i++) {
+		u32 frames;
+
+		spin_lock_bh(&wifi->data_tx_lock);
+		frames = wifi->awdl_tx_status[i];
+		spin_unlock_bh(&wifi->data_tx_lock);
+		if (frames)
+			seq_printf(s, "tx status %#04x (%s): %u frames\n", i,
+				   fw_tx_status_name(i), frames);
+	}
 	for (unsigned int i = 1; i < AWDL_TR_COUNT; i++) {
 		static const char *const names[] = { "none", "need", "opening",
 						     "up", "ready", "failed",

@@ -502,31 +502,43 @@ static void completions(struct centauri_t6050_wifi *wifi)
 
 /* aci_debug: the host side of a firmware halt after the ACI probe used another interface */
 static void aci_halt_log(struct centauri_t6050_wifi *wifi, u32 stage);
+#define MAIN_RING_SLOTS 16 /* the context header's main TR size */
 static int alpha_message(struct centauri_t6050_wifi *wifi, const void *message,
 			 size_t size)
 {
 	u16 head = wifi->main_head;
+	/*
+	 * The main transfer ring has MAIN_RING_SLOTS entries. Each message
+	 * waits for the firmware to take it, so the ring is empty here and a
+	 * slot (and its 512-byte buffer) is free to reuse: past the 15th
+	 * message (AWDL's rings) the producer index wraps.
+	 */
+	u16 slot = head % MAIN_RING_SLOTS, next = (head + 1) % MAIN_RING_SLOTS;
 	u8 *descriptor;
 	unsigned long deadline = jiffies + msecs_to_jiffies(2000);
 
-	if (head >= 15 || size > 512)
+	if (size > 512)
 		return -ENOSPC;
-	memcpy(wifi->a.messages + (head + 1) * 512, message, size);
-	descriptor = wifi->a.context + wifi->a.mtr + 16 * head;
+	if (head >= MAIN_RING_SLOTS - 1 && index_read(wifi, 1, 0) != slot)
+		return -EBUSY;
+	memcpy(wifi->a.messages + (slot + 1) * 512, message, size);
+	descriptor = wifi->a.context + wifi->a.mtr + 16 * slot;
 	put_unaligned_le32(1 | (size << 8), descriptor);
-	put_unaligned_le64(wifi->a.messages_dma + (head + 1) * 512,
+	put_unaligned_le64(wifi->a.messages_dma + (slot + 1) * 512,
 			   descriptor + 4);
-	put_unaligned_le32(head + 1, descriptor + 12);
-	index_write(wifi, 3, 0, head + 1);
+	put_unaligned_le32(slot + 1, descriptor + 12);
+	index_write(wifi, 3, 0, next);
 	if (head)
-		index_write(wifi, 3, 8, head + 1);
+		index_write(wifi, 3, 8, next);
 	dma_wmb();
 	wifi->main_head++;
 	writel(1, wifi->a.bar + 0x1004);
 	do {
 		if (readl(wifi->a.bar + 8) != 2)
 			return -EIO;
-		if (index_read(wifi, 1, 0) >= head + 1) {
+		if (head + 1 < MAIN_RING_SLOTS ?
+			    index_read(wifi, 1, 0) >= head + 1 :
+			    index_read(wifi, 1, 0) == next) {
 			dma_rmb();
 			completions(wifi);
 			return 0;
@@ -836,8 +848,7 @@ static void awdl_rx_queue(struct centauri_t6050_wifi *wifi, const u8 *frame,
 		dev->stats.rx_errors++;
 		return;
 	}
-	if (!netif_running(dev) ||
-	    skb_queue_len(&wifi->awdl_rx_frames) >= DATA_TX_QUEUE_LIMIT) {
+	if (!netif_running(dev)) {
 		dev->stats.rx_dropped++;
 		return;
 	}
@@ -986,25 +997,25 @@ static bool data_rx_pending(struct centauri_t6050_wifi *wifi)
  * awdl0 if there is one, give the buffers back to ring 12. Caller holds data_rx_lock: ring 12
  * is the station's RX free ring too (data_rx_collect()).
  */
-static void drain_awdl_rx(struct centauri_t6050_wifi *wifi)
+static int drain_awdl_rx(struct centauri_t6050_wifi *wifi, int budget)
 {
 	u16 head, tail, post;
-	unsigned int processed = 0;
+	int processed = 0;
 
 	lockdep_assert_held(&wifi->data_rx_lock);
-	if (!(READ_ONCE(wifi->data_rings_open) & BIT(4)) ||
+	if (budget <= 0 || !(READ_ONCE(wifi->data_rings_open) & BIT(4)) ||
 	    !data_ready(wifi, AWDL_RX_BIT))
-		return;
+		return 0;
 	head = index_read(wifi, 0, AWDL_RX_VECTOR);
 	tail = index_read(wifi, 2, AWDL_RX_VECTOR);
 	post = index_read(wifi, 3, 12);
 	if (head >= DATA_RX_SLOTS || tail >= DATA_RX_SLOTS ||
 	    post >= DATA_RX_SLOTS) {
 		wifi->awdl_rx_bad++;
-		return;
+		return 0;
 	}
 	dma_rmb();
-	while (tail != head && processed < (DATA_RX_SLOTS - 1)) {
+	while (tail != head && processed < budget) {
 		u8 *completion = wifi->a.window + AWDL_RX_OFFSET + tail * 32;
 		u32 header = get_unaligned_le32(completion);
 		u32 info = get_unaligned_le32(completion + 4);
@@ -1058,6 +1069,7 @@ static void drain_awdl_rx(struct centauri_t6050_wifi *wifi)
 		dma_wmb();
 		writel(1, wifi->a.bar + 0x1050);
 	}
+	return processed;
 }
 
 static bool data_tx_completion_span(u16 cookie, u16 wire_count, u8 flags,
@@ -1284,11 +1296,14 @@ static void awdl_tx_reap(struct centauri_t6050_wifi *wifi)
 		    !data_tx_completion_span(cookie, count, entry[1], &first,
 					     &count) ||
 		    count > AWDL_TR_BUFFERS) {
+			/* Logged, counted and passed: one bad entry must not stall the ring */
 			if (!wifi->awdl_tx_bad++)
 				dev_info(&wifi->control->pdev->dev,
 					 "AWDL TX completion %u refused: %32ph\n",
 					 tail, entry);
-			break;
+			tail = (tail + 1) % DATA_TX_SLOTS;
+			completed = true;
+			continue;
 		}
 		tr = &wifi->awdl_tr[ring - AWDL_TR_FIRST];
 		for (i = 0; i < count; i++) {
@@ -1305,8 +1320,11 @@ static void awdl_tx_reap(struct centauri_t6050_wifi *wifi)
 		completed = true;
 	}
 	if (completed) {
+		dma_wmb();
 		index_write(wifi, 2, AWDL_TX_CR_VECTOR, tail);
 		dma_wmb();
+		/* As data_tx_run(): the TX doorbell tells the firmware */
+		writel(1, wifi->a.bar + 0x1030);
 	}
 }
 
@@ -1481,7 +1499,8 @@ static int rx_poll(struct napi_struct *napi, int budget)
 	done = data_rx_collect(wifi, napi, budget, &frames);
 	if (done)
 		ps_note(wifi, &wifi->ps_rx, done);
-	drain_awdl_rx(wifi);
+	/* AWDL's frames count toward the budget: what is left waits on its ring */
+	done += drain_awdl_rx(wifi, budget - done);
 	skb_queue_splice_init(&wifi->awdl_rx_frames, &awdl_frames);
 	spin_unlock(&wifi->data_rx_lock);
 	/*
@@ -1536,7 +1555,7 @@ static void data_kick(struct centauri_t6050_wifi *wifi)
 	local_bh_disable();
 	spin_lock(&wifi->data_rx_lock);
 	data_rx_collect(wifi, NULL, DATA_RX_SLOTS - 1, &none);
-	drain_awdl_rx(wifi);
+	drain_awdl_rx(wifi, DATA_RX_SLOTS - 1);
 	skb_queue_splice_init(&wifi->awdl_rx_frames, &none);
 	spin_unlock(&wifi->data_rx_lock);
 	while ((skb = __skb_dequeue(&none)))
@@ -4872,6 +4891,8 @@ static void awdl_destroy(struct centauri_t6050_wifi *wifi, bool stop)
 	int ret;
 
 	mutex_lock(&wifi->awdl_mutex);
+	/* A removal asked for by wlan0's stop is this one */
+	clear_bit(AWDL_F_DESTROY, &wifi->awdl_flags);
 	dev = wifi->awdl_dev;
 	if (!dev)
 		goto out;
@@ -4891,7 +4912,9 @@ static void awdl_destroy(struct centauri_t6050_wifi *wifi, bool stop)
 		dev_info(&wifi->control->pdev->dev, "AWDL: interface stopped: %d\n",
 			 ret);
 	}
-	WRITE_ONCE(wifi->awdl_started, false);
+	/* Without @stop the firmware's state is the caller's to tell */
+	if (stop)
+		WRITE_ONCE(wifi->awdl_started, false);
 	memset(wifi->awdl_peers, 0, sizeof(wifi->awdl_peers));
 	mutex_unlock(&wifi->lock);
 	/* RX: the frames in flight to it were taken under data_rx_lock */
@@ -5063,7 +5086,10 @@ static bool awdl_links_run(struct centauri_t6050_wifi *wifi)
 			spin_lock_bh(&wifi->data_tx_lock);
 			if (link->state == AWDL_LINK_OPENING)
 				link->state = AWDL_LINK_UP;
+			state = link->state;
 			spin_unlock_bh(&wifi->data_tx_lock);
+			if (state != AWDL_LINK_UP)
+				break;
 			fallthrough;
 		case AWDL_LINK_UP:
 			mutex_lock(&wifi->lock);
@@ -5383,7 +5409,10 @@ static int data_ring_open_client(struct centauri_t6050_wifi *wifi,
 	if (!ret && readl(wifi->a.bar + 8) != 2)
 		ret = -EIO;
 	if (ret) {
-		wifi->data_failed = true;
+		/* AWDL's rings (77, 26-33) never take the station's data down */
+		if (id != AWDL_TX_CR &&
+		    (id < AWDL_TR_FIRST || id >= AWDL_TR_FIRST + AWDL_TR_COUNT))
+			wifi->data_failed = true;
 		goto out;
 	}
 	if (transfer && id == 12) {
@@ -5653,11 +5682,15 @@ static ssize_t aci_write(struct file *file, const char __user *ubuf,
 		wifi->command_ifidx = ACI_IF_STATION;
 		if (!ret && ifidx == 1 && id == 2)
 			wifi->aci_awdl_started = jiffies ?: 1;
-		/* awdl: configure makes awdl0, start brings it up, stop removes it */
-		if (!ret && ifidx == AWDL_HW_INDEX && level >= AWDL_RX) {
+		/*
+		 * awdl: configure makes awdl0 (at awdl >= 1), start brings it
+		 * up, stop removes it. Start and stop are followed whatever
+		 * awdl is now: it can change at run time.
+		 */
+		if (!ret && ifidx == AWDL_HW_INDEX) {
 			struct net_device *dev = READ_ONCE(wifi->awdl_dev);
 
-			if (id == 1 && count - 8 >= ETH_ALEN) {
+			if (id == 1 && count - 8 >= ETH_ALEN && level >= AWDL_RX) {
 				awdl_make = true;
 				ether_addr_copy(awdl_mac, buf + 8);
 			} else if (id == 2) {

@@ -200,11 +200,13 @@ MODULE_PARM_DESC(awdl_ring_ac,
 #define AWDL_SYNC_GAP (2 * HZ)
 #define AWDL_SYNC_RETRY (5 * HZ)
 /*
- * The same choice is programmed at most this often while the firmware
- * follows another tree (it keeps to a master it hears better: a weak one
- * with a higher metric is refused), until it is seen following ours.
+ * The same choice is programmed at most this often in a row while the
+ * firmware follows another tree (it keeps to a master it hears better: a
+ * weak one with a higher metric is refused), then once a minute, until it
+ * is seen in ours.
  */
 #define AWDL_SYNC_TRIES 4
+#define AWDL_SYNC_SLOW (60 * HZ)
 /*
  * AWDL's TX completion ring: the data-tx pool's next ring after the
  * station's 76, bound to interface 1. Its interrupt is the station's TX
@@ -231,6 +233,8 @@ MODULE_PARM_DESC(awdl_ring_ac,
 #define AWDL_TR_BIT(i) (8 + (i))
 /* Failed AWDL TX completions logged whole, per awdl0 */
 #define AWDL_TX_FAILED_LOG 16
+/* A full ring that completes nothing for this long drops instead of waiting */
+#define AWDL_TX_STALL (2 * HZ)
 #define AWDL_TX_BUFFER (DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE)
 static_assert(AWDL_TX_CR_OFFSET >= AWDL_RX_OFFSET + DATA_RX_SLOTS * 32);
 static_assert(AWDL_TX_CR_OFFSET + DATA_TX_SLOTS * 32 <= TR_BASE);
@@ -303,6 +307,8 @@ struct awdl_tr {
 	u32 submitted, completed, failed, dropped;
 	/* The last frame posted, or the open */
 	unsigned long used;
+	/* Found full by awdl_xmit() since (0: not full), for its stall bound */
+	unsigned long full_at;
 };
 
 /*
@@ -1417,6 +1423,7 @@ static void awdl_tx_reap(struct centauri_t6050_wifi *wifi)
 			continue;
 		}
 		tr = &wifi->awdl_tr[ring - AWDL_TR_FIRST];
+		tr->full_at = 0;
 		for (i = 0; i < count; i++) {
 			unsigned int buffer = (first + i) % AWDL_TR_BUFFERS;
 
@@ -1456,11 +1463,6 @@ static void awdl_tx_reap(struct centauri_t6050_wifi *wifi)
 	}
 }
 
-/*
- * awdl: post one Ethernet frame on AWDL TX ring @i, in AWDL's framing (the
- * 802.3 + LLC/SNAP + AWDL header macOS builds). Returns false when the ring
- * is not open or full. Caller holds data_tx_lock; the doorbell is rung.
- */
 /* awdl: whether ring @i has no slot or buffer for one more frame. data_tx_lock. */
 static bool awdl_tr_full(struct centauri_t6050_wifi *wifi, unsigned int i)
 {
@@ -1473,6 +1475,11 @@ static bool awdl_tr_full(struct centauri_t6050_wifi *wifi, unsigned int i)
 	       (post + 1) % AWDL_TR_SLOTS == index_read(wifi, 1, id);
 }
 
+/*
+ * awdl: post one Ethernet frame on AWDL TX ring @i, in AWDL's framing (the
+ * 802.3 + LLC/SNAP + AWDL header macOS builds). Returns false when the ring
+ * is not open or full. Caller holds data_tx_lock; the doorbell is rung.
+ */
 static bool awdl_tr_post(struct centauri_t6050_wifi *wifi, unsigned int i,
 			 struct sk_buff *skb)
 {
@@ -5075,11 +5082,12 @@ enum { AWDL_TX_DONE, AWDL_TX_KEPT, AWDL_TX_FULL };
  * awdl: send a unicast frame on its peer's ring, or keep it for the link
  * the first frame to a peer asks for. AWDL_TX_DONE: posted (*sent) or to be
  * dropped; AWDL_TX_KEPT: it waits for the link (awdl_work posts or drops
- * it); AWDL_TX_FULL: the peer's ring is full (the caller stops the queue).
+ * it); AWDL_TX_FULL: the peer's ring (*@ring) is full (the caller stops
+ * the queue).
  * Caller holds data_tx_lock.
  */
 static int awdl_unicast(struct centauri_t6050_wifi *wifi, struct sk_buff *skb,
-			bool *sent)
+			bool *sent, unsigned int *ring)
 {
 	const u8 *mac = skb->data;
 	struct awdl_link *link;
@@ -5090,8 +5098,10 @@ static int awdl_unicast(struct centauri_t6050_wifi *wifi, struct sk_buff *skb,
 	link = &wifi->awdl_link[i];
 	switch (link->state) {
 	case AWDL_LINK_READY:
-		if (awdl_tr_full(wifi, i))
+		if (awdl_tr_full(wifi, i)) {
+			*ring = i;
 			return AWDL_TX_FULL;
+		}
 		*sent = awdl_tr_post(wifi, i, skb);
 		if (!*sent)
 			wifi->awdl_tr[i].dropped++;
@@ -5120,6 +5130,7 @@ static netdev_tx_t awdl_xmit(struct sk_buff *skb, struct net_device *dev)
 		*(struct centauri_t6050_wifi **)netdev_priv(dev);
 	unsigned int length = skb->len;
 	int level = READ_ONCE(awdl), what = AWDL_TX_DONE;
+	unsigned int skb_tr = AWDL_TR_MC;
 	bool sent = false;
 
 	if (READ_ONCE(wifi->stopping) || !READ_ONCE(wifi->awdl_started) ||
@@ -5135,9 +5146,23 @@ static netdev_tx_t awdl_xmit(struct sk_buff *skb, struct net_device *dev)
 		if (what == AWDL_TX_DONE && !sent)
 			wifi->awdl_tr[AWDL_TR_MC].dropped++;
 	} else if (level >= AWDL_TX_UC) {
-		what = awdl_unicast(wifi, skb, &sent);
+		what = awdl_unicast(wifi, skb, &sent, &skb_tr);
 	}
 	if (what == AWDL_TX_FULL) {
+		struct awdl_tr *tr = &wifi->awdl_tr[skb_tr];
+
+		/*
+		 * A ring full for AWDL_TX_STALL without one completion (one
+		 * that never came holds its buffer): drop instead of holding
+		 * every other peer and multicast behind it.
+		 */
+		if (!tr->full_at) {
+			tr->full_at = jiffies ?: 1;
+		} else if (time_after(jiffies, tr->full_at + AWDL_TX_STALL)) {
+			tr->dropped++;
+			spin_unlock(&wifi->data_tx_lock);
+			goto drop;
+		}
 		/*
 		 * awdl_tx_reap() wakes the queue once a buffer is free: both
 		 * run under data_tx_lock, so the wake cannot come first. The
@@ -5638,12 +5663,14 @@ static bool awdl_sync_run(struct centauri_t6050_wifi *wifi)
 	 * itself, the master) and the tree's master: the firmware joined
 	 */
 	joined = wifi->awdl_aw_count &&
-		 ether_addr_equal(wifi->awdl_aw + AWDL_AW_SYNC, info.master) &&
-		 ether_addr_equal(wifi->awdl_aw + AWDL_AW_MASTER, parent_mac);
+		 ether_addr_equal(wifi->awdl_aw + AWDL_AW_SYNC, info.master);
 	if (same && joined)
 		wifi->awdl_sync_tries = 0;
-	if (same && (joined || wifi->awdl_sync_tries >= AWDL_SYNC_TRIES ||
-		     time_before(jiffies, wifi->awdl_synced_at + AWDL_SYNC_RETRY)))
+	if (same &&
+	    (joined ||
+	     time_before(jiffies, wifi->awdl_synced_at + AWDL_SYNC_RETRY) ||
+	     (wifi->awdl_sync_tries >= AWDL_SYNC_TRIES &&
+	      time_before(jiffies, wifi->awdl_synced_at + AWDL_SYNC_SLOW))))
 		return true;
 	if (wifi->awdl_sync_count &&
 	    time_before(jiffies, wifi->awdl_synced_at + AWDL_SYNC_GAP))
@@ -5672,7 +5699,9 @@ static bool awdl_sync_run(struct centauri_t6050_wifi *wifi)
 	wifi->command_ifidx = ACI_IF_STATION;
 
 	wifi->awdl_sync_count++;
-	wifi->awdl_sync_tries = same ? wifi->awdl_sync_tries + 1 : 1;
+	/* A command that failed (ring full, refused) is not a try */
+	if (!ret && !ret2)
+		wifi->awdl_sync_tries = same ? wifi->awdl_sync_tries + 1 : 1;
 	wifi->awdl_synced_at = jiffies;
 	wifi->awdl_sync_ret = ret ? ret : ret2;
 	ether_addr_copy(wifi->awdl_parent, parent_mac);
@@ -6307,11 +6336,10 @@ static int awdl_nl_state(struct sk_buff *msg, struct centauri_t6050_wifi *wifi)
 	    is_valid_ether_addr(wifi->awdl_root)) {
 		ether_addr_copy(master, wifi->awdl_root);
 		ether_addr_copy(parent, wifi->awdl_parent);
+		/* In the master's tree (through @parent or another peer) */
 		synced = wifi->awdl_aw_count &&
 			 ether_addr_equal(wifi->awdl_aw + AWDL_AW_SYNC,
-					  wifi->awdl_root) &&
-			 ether_addr_equal(wifi->awdl_aw + AWDL_AW_MASTER,
-					  wifi->awdl_parent);
+					  wifi->awdl_root);
 	}
 	if (running && wifi->awdl_aw_count)
 		channel = wifi->awdl_aw[AWDL_AW_CHANNEL];

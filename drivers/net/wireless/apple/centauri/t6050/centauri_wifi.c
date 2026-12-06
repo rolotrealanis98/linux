@@ -271,6 +271,15 @@ struct centauri_t6050_wifi {
 	size_t aci_result_size;
 	struct aci_frame_record aci_frames[ACI_FRAME_LOG];
 	unsigned int aci_frame_count;
+	/*
+	 * aci_debug, AWDL halt study (airdrop-9): when the probe started AWDL,
+	 * whether this firmware run's halt was already logged, and the first
+	 * data RX completion drain_data_rx() refused (it stops at it).
+	 */
+	unsigned long aci_awdl_started;
+	bool aci_halt_logged;
+	u8 data_rx_bad_entry[32];
+	u32 data_rx_bad_first_tail;
 };
 
 static int query_link_status(struct centauri_t6050_wifi *wifi);
@@ -338,6 +347,8 @@ static void completions(struct centauri_t6050_wifi *wifi)
 	dma_wmb();
 }
 
+/* aci_debug: the host side of a firmware halt after the ACI probe used another interface */
+static void aci_halt_log(struct centauri_t6050_wifi *wifi, u32 stage);
 static int alpha_message(struct centauri_t6050_wifi *wifi, const void *message,
 			 size_t size)
 {
@@ -690,6 +701,13 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 		if ((header >> 16) != 12 || !cookie ||
 		    cookie > (DATA_RX_SLOTS - 1) || length > 4096 ||
 		    get_unaligned_le32(completion + 8)) {
+			if (!wifi->data_rx_bad && READ_ONCE(aci_debug)) {
+				memcpy(wifi->data_rx_bad_entry, completion, 32);
+				wifi->data_rx_bad_first_tail = tail;
+				dev_info(&wifi->control->pdev->dev,
+					 "AWDL halt study: data RX completion %u refused: %32ph\n",
+					 tail, completion);
+			}
 			wifi->data_rx_bad++;
 			break;
 		}
@@ -1278,6 +1296,81 @@ static void aci_frame_record(struct centauri_t6050_wifi *wifi, const u8 *packet,
 	wifi->aci_frame_count++;
 }
 
+/*
+ * aci_debug, once per firmware run, when the firmware is found out of its
+ * running stage after the probe used another interface: what the host side
+ * looked like. Only host memory is read (rings, index arrays, the driver's
+ * own counters), never the N1. The lines go to the kernel log, which the
+ * airdrop-9 runner streams off the Mac, because the N1 reset that follows
+ * drops the debugfs logs.
+ */
+static void aci_halt_log(struct centauri_t6050_wifi *wifi, u32 stage)
+{
+	struct device *dev = &wifi->control->pdev->dev;
+	unsigned int i, first;
+
+	if (!READ_ONCE(aci_debug) || !wifi->aci_other_if ||
+	    wifi->aci_halt_logged)
+		return;
+	wifi->aci_halt_logged = true;
+	dev_info(dev,
+		 "AWDL halt study: stage %#x, %d ms after the AWDL start (0 = not started)\n",
+		 stage, wifi->aci_awdl_started ?
+		 jiffies_to_msecs(jiffies - wifi->aci_awdl_started) : 0);
+	dev_info(dev,
+		 "AWDL halt study: control rings seen %u/%u/%u next %u/%u/%u posted %u/%u/%u\n",
+		 wifi->rx_seen[2], wifi->rx_seen[3], wifi->rx_seen[4],
+		 wifi->rx_next[2], wifi->rx_next[3], wifi->rx_next[4],
+		 wifi->rx_head[2], wifi->rx_head[3], wifi->rx_head[4]);
+	dev_info(dev,
+		 "AWDL halt study: index arrays: CR head 0..4 %u %u %u %u %u, CR tail 0..4 %u %u %u %u %u, TR head 1..4 %u %u %u %u, TR tail 1..4 %u %u %u %u\n",
+		 index_read(wifi, 0, 0), index_read(wifi, 0, 1),
+		 index_read(wifi, 0, 2), index_read(wifi, 0, 3),
+		 index_read(wifi, 0, 4), index_read(wifi, 2, 0),
+		 index_read(wifi, 2, 1), index_read(wifi, 2, 2),
+		 index_read(wifi, 2, 3), index_read(wifi, 2, 4),
+		 index_read(wifi, 3, 1), index_read(wifi, 3, 2),
+		 index_read(wifi, 3, 3), index_read(wifi, 3, 4),
+		 index_read(wifi, 1, 1), index_read(wifi, 1, 2),
+		 index_read(wifi, 1, 3), index_read(wifi, 1, 4));
+	dev_info(dev,
+		 "AWDL halt study: data rings open %#x: RX CR 207 head %u tail %u, RX TR 12 host %u fw %u; TX CR 192 head %u tail %u, TX TR 25 host %u fw %u\n",
+		 wifi->data_rings_open, index_read(wifi, 0, 207),
+		 index_read(wifi, 2, 207), index_read(wifi, 3, 12),
+		 index_read(wifi, 1, 12), index_read(wifi, 0, 192),
+		 index_read(wifi, 2, 192), index_read(wifi, 3, 25),
+		 index_read(wifi, 1, 25));
+	dev_info(dev,
+		 "AWDL halt study: data RX received %u reposted %u bad %u (first refused at %u: %32ph); TX submitted %u completed %u failed %u bad %u\n",
+		 wifi->data_rx_received, wifi->data_rx_reposted,
+		 wifi->data_rx_bad, wifi->data_rx_bad_first_tail,
+		 wifi->data_rx_bad_entry, wifi->data_tx_submitted,
+		 wifi->data_tx_completed, wifi->data_tx_failed,
+		 wifi->data_tx_bad);
+	first = wifi->aci_event_count > 8 ? wifi->aci_event_count - 8 : 0;
+	for (i = first; i < wifi->aci_event_count; i++) {
+		const struct aci_event_record *e =
+			&wifi->aci_events[i % ACI_EVENT_LOG];
+
+		dev_info(dev,
+			 "AWDL halt study: event %u id %#x if %u t %u status %u size %u: %16ph\n",
+			 i, e->id, e->header[ACI_HDR_IFIDX],
+			 get_unaligned_le32(e->header + 4), e->status, e->size,
+			 e->data);
+	}
+	first = wifi->aci_frame_count > 8 ? wifi->aci_frame_count - 8 : 0;
+	for (i = first; i < wifi->aci_frame_count; i++) {
+		const struct aci_frame_record *f =
+			&wifi->aci_frames[i % ACI_FRAME_LOG];
+
+		dev_info(dev,
+			 "AWDL halt study: frame %u if %u t %u size %u: %32ph\n",
+			 i, f->header[ACI_HDR_IFIDX],
+			 get_unaligned_le32(f->header + 4), f->size,
+			 f->data + 0x60);
+	}
+}
+
 static void drain(struct centauri_t6050_wifi *wifi)
 {
 	unsigned int ring;
@@ -1498,6 +1591,7 @@ static int command_reply(struct centauri_t6050_wifi *wifi, u32 id,
 				"Wi-Fi command %#x lost transport: stage=%#x sequence=%u rx=%u\n",
 				id, stage, sequence, wifi->rx_seen[2]);
 			command_fault(wifi);
+			aci_halt_log(wifi, stage);
 			if (!wifi->pm_prepared)
 				centauri_t6050_fault_report(wifi->control,
 							    "command: Alpha stage");
@@ -2056,6 +2150,7 @@ static bool scan_transport_stopped(struct centauri_t6050_wifi *wifi)
 				"Wi-Fi Alpha firmware stopped during scan: stage=%#x\n",
 				stage);
 		}
+		aci_halt_log(wifi, stage);
 		if (!wifi->pm_prepared)
 			centauri_t6050_fault_report(wifi->control,
 						    "scan: Alpha stage");
@@ -2933,6 +3028,7 @@ static void connect_worker(struct work_struct *work)
 						"Wi-Fi Alpha firmware stopped during connect: stage=%#x\n",
 						stage);
 				}
+				aci_halt_log(wifi, stage);
 				if (!wifi->pm_prepared)
 					centauri_t6050_fault_report(wifi->control,
 								    "connect: Alpha stage");
@@ -3104,6 +3200,7 @@ static void link_worker(struct work_struct *work)
 			dev_err(&wifi->control->pdev->dev,
 				"Wi-Fi Alpha firmware stopped: stage=%#x\n", stage);
 		}
+		aci_halt_log(wifi, stage);
 		if (!wifi->pm_prepared)
 			centauri_t6050_fault_report(wifi->control,
 						    "link: Alpha stage");
@@ -3141,6 +3238,7 @@ static int wait_disconnect(struct centauri_t6050_wifi *wifi)
 						"Wi-Fi Alpha firmware stopped during disconnect: stage=%#x\n",
 						stage);
 				}
+				aci_halt_log(wifi, stage);
 				if (!wifi->pm_prepared)
 					centauri_t6050_fault_report(wifi->control,
 								    "disconnect: Alpha stage");
@@ -4349,6 +4447,8 @@ static ssize_t aci_write(struct file *file, const char __user *ubuf,
 		ret = command_reply(wifi, id, buf + 8, count - 8,
 				    wifi->aci_result + 8, &reply_size, NULL);
 		wifi->command_ifidx = ACI_IF_STATION;
+		if (!ret && ifidx == 1 && id == 2)
+			wifi->aci_awdl_started = jiffies ?: 1;
 		if (ret && ret != -EREMOTEIO)
 			reply_size = 0;
 	}

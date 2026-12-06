@@ -16,6 +16,7 @@
 #include <net/regulatory.h>
 #include <net/sock.h>
 #include "centauri_t6050.h"
+#include "centauri_awdl.h"
 
 #define CR_BASE 0x100000
 #define TR_BASE 0x400000

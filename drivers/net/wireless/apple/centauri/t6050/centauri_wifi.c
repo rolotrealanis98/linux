@@ -200,6 +200,12 @@ MODULE_PARM_DESC(awdl_ring_ac,
 #define AWDL_SYNC_GAP (2 * HZ)
 #define AWDL_SYNC_RETRY (5 * HZ)
 /*
+ * The same choice is programmed at most this often while the firmware
+ * follows another tree (it keeps to a master it hears better: a weak one
+ * with a higher metric is refused), until it is seen following ours.
+ */
+#define AWDL_SYNC_TRIES 4
+/*
  * AWDL's TX completion ring: the data-tx pool's next ring after the
  * station's 76, bound to interface 1. Its interrupt is the station's TX
  * vector (macOS gives it its own MSI; Linux polls both from rx_napi).
@@ -521,7 +527,7 @@ struct centauri_t6050_wifi {
 	 */
 	u8 awdl_parent[ETH_ALEN], awdl_root[ETH_ALEN], awdl_forced[ETH_ALEN];
 	unsigned long awdl_synced_at;
-	u32 awdl_sync_count;
+	u32 awdl_sync_count, awdl_sync_tries;
 	int awdl_sync_ret;
 	/* The last country cfg80211 named (wifi->lock), for the data path state */
 	u8 awdl_country[2];
@@ -5634,7 +5640,9 @@ static bool awdl_sync_run(struct centauri_t6050_wifi *wifi)
 	joined = wifi->awdl_aw_count &&
 		 ether_addr_equal(wifi->awdl_aw + AWDL_AW_SYNC, info.master) &&
 		 ether_addr_equal(wifi->awdl_aw + AWDL_AW_MASTER, parent_mac);
-	if (same && (joined ||
+	if (same && joined)
+		wifi->awdl_sync_tries = 0;
+	if (same && (joined || wifi->awdl_sync_tries >= AWDL_SYNC_TRIES ||
 		     time_before(jiffies, wifi->awdl_synced_at + AWDL_SYNC_RETRY)))
 		return true;
 	if (wifi->awdl_sync_count &&
@@ -5664,6 +5672,7 @@ static bool awdl_sync_run(struct centauri_t6050_wifi *wifi)
 	wifi->command_ifidx = ACI_IF_STATION;
 
 	wifi->awdl_sync_count++;
+	wifi->awdl_sync_tries = same ? wifi->awdl_sync_tries + 1 : 1;
 	wifi->awdl_synced_at = jiffies;
 	wifi->awdl_sync_ret = ret ? ret : ret2;
 	ether_addr_copy(wifi->awdl_parent, parent_mac);

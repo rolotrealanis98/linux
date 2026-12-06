@@ -367,11 +367,33 @@ struct centauri_t6050_wifi {
 	/* awdl: AWDL's TX rings (data_tx_lock) and their completion ring. */
 	struct awdl_tr awdl_tr[AWDL_TR_COUNT];
 	u32 awdl_tx_bad;
+	/*
+	 * awdl: awdl0. Created and removed under awdl_mutex, which comes
+	 * before RTNL and wifi->lock; published under data_rx_lock, which
+	 * the RX paths hold while they use it, and changed under wifi->lock
+	 * too, so that a holder of either sees it alive.
+	 */
+	struct mutex awdl_mutex;
+	struct net_device *awdl_dev;
+	/* The firmware runs AWDL: the probe's start succeeded. wifi->lock. */
+	bool awdl_started;
+	struct work_struct awdl_work;
+	unsigned long awdl_flags;
+	/* Frames for awdl0, under data_rx_lock until it is dropped. */
+	struct sk_buff_head awdl_rx_frames;
+	u32 awdl_rx_station_ring, awdl_rx_unframed;
+	/* The last AciEventAvailabilityWindow on interface 1 (wifi->lock). */
+	u8 awdl_aw[AWDL_AW_SIZE];
+	u32 awdl_aw_count;
 };
+
+/* awdl_flags */
+#define AWDL_F_DESTROY 0
 
 static int query_link_status(struct centauri_t6050_wifi *wifi);
 static int data_ring_open_client(struct centauri_t6050_wifi *wifi,
 				 unsigned int id, const u8 *client);
+static void awdl_destroy(struct centauri_t6050_wifi *wifi, bool stop);
 
 static const u32 rx_buffer[5] = { 0, 0, 0x620000, 0x680000, 0x700000 };
 static const u16 ring_size[5] = { 0, 64, 192, 96, 192 };
@@ -752,6 +774,46 @@ static bool data_ready(struct centauri_t6050_wifi *wifi, unsigned int bit)
 }
 
 /*
+ * awdl: queue a frame of the AWDL interface for awdl0, in Ethernet form (the
+ * firmware leaves AWDL's LLC/SNAP framing on, as on macOS). Caller holds
+ * data_rx_lock; the frames go up once it is dropped.
+ */
+static void awdl_rx_queue(struct centauri_t6050_wifi *wifi, const u8 *frame,
+			  unsigned int length)
+{
+	struct net_device *dev = wifi->awdl_dev;
+	struct sk_buff *skb;
+	int strip;
+
+	lockdep_assert_held(&wifi->data_rx_lock);
+	if (!dev)
+		return;
+	strip = awdl_rx_strip(frame, length);
+	if (strip < 0) {
+		wifi->awdl_rx_unframed++;
+		dev->stats.rx_errors++;
+		return;
+	}
+	if (!netif_running(dev) ||
+	    skb_queue_len(&wifi->awdl_rx_frames) >= DATA_TX_QUEUE_LIMIT) {
+		dev->stats.rx_dropped++;
+		return;
+	}
+	skb = netdev_alloc_skb_ip_align(dev, length - strip);
+	if (!skb) {
+		dev->stats.rx_dropped++;
+		return;
+	}
+	skb_put_data(skb, frame, 2 * ETH_ALEN);
+	skb_put_data(skb, frame + 2 * ETH_ALEN + strip,
+		     length - 2 * ETH_ALEN - strip);
+	skb->protocol = eth_type_trans(skb, dev);
+	dev->stats.rx_packets++;
+	dev->stats.rx_bytes += length - strip;
+	__skb_queue_tail(&wifi->awdl_rx_frames, skb);
+}
+
+/*
  * Take up to @budget frames off the data RX completion ring and post their
  * buffers back. With @napi the frames go to @frames for GRO; without (the
  * interface is down) they are dropped. Caller holds data_rx_lock.
@@ -785,7 +847,7 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 		u16 cookie = info & 0xffff, length = info >> 16;
 		u16 next = (post + 1) % DATA_RX_SLOTS;
 		u8 *packet, *descriptor;
-		u32 buffer;
+		u32 buffer, footer;
 
 		if ((header >> 16) != 12 || !cookie ||
 		    cookie > (DATA_RX_SLOTS - 1) || length > 4096 ||
@@ -807,8 +869,18 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 		packet = wifi->a.window + buffer;
 
 		wifi->data_rx_received++;
-		if (deliver) {
-			u32 footer = get_unaligned_le32(completion + 12);
+		footer = get_unaligned_le32(completion + 12);
+		if (wifi->awdl_dev &&
+		    awdl_completion_ifidx(footer) == AWDL_HW_INDEX) {
+			/* awdl: an AWDL frame on the station's ring */
+			unsigned int offset, frame_length;
+
+			wifi->awdl_rx_station_ring++;
+			if (data_rx_frame(packet, 4096, length, footer, &offset,
+					  &frame_length))
+				awdl_rx_queue(wifi, packet + offset,
+					      frame_length);
+		} else if (deliver) {
 			unsigned int offset, frame_length;
 			struct sk_buff *skb = NULL;
 
@@ -868,8 +940,9 @@ static bool data_rx_pending(struct centauri_t6050_wifi *wifi)
 }
 
 /*
- * aci_debug, awdl_rx_ring: consume the AWDL RX completion ring, give the buffers back to ring 12.
- * Caller holds data_rx_lock: ring 12 is the station's RX free ring too (data_rx_collect()).
+ * aci_debug, awdl_rx_ring or awdl: consume the AWDL RX completion ring, queue its frames for
+ * awdl0 if there is one, give the buffers back to ring 12. Caller holds data_rx_lock: ring 12
+ * is the station's RX free ring too (data_rx_collect()).
  */
 static void drain_awdl_rx(struct centauri_t6050_wifi *wifi)
 {
@@ -916,6 +989,18 @@ static void drain_awdl_rx(struct centauri_t6050_wifi *wifi)
 				 wifi->awdl_rx_received, length, completion,
 				 wifi->a.window + buffer);
 		wifi->awdl_rx_received++;
+		if (wifi->awdl_dev) {
+			u32 footer = get_unaligned_le32(completion + 12);
+			unsigned int offset, frame_length;
+
+			if (data_rx_frame(wifi->a.window + buffer, 4096, length,
+					  footer, &offset, &frame_length))
+				awdl_rx_queue(wifi,
+					      wifi->a.window + buffer + offset,
+					      frame_length);
+			else
+				wifi->awdl_dev->stats.rx_errors++;
+		}
 		descriptor = wifi->a.window + 0x520000 + post * 16;
 		put_unaligned_le32(1 | (4096 << 8), descriptor);
 		put_unaligned_le64(wifi->a.window_dma + buffer, descriptor + 4);
@@ -1184,6 +1269,61 @@ static void awdl_tx_reap(struct centauri_t6050_wifi *wifi)
 }
 
 /*
+ * awdl: post one Ethernet frame on AWDL TX ring @i, in AWDL's framing (the
+ * 802.3 + LLC/SNAP + AWDL header macOS builds). Returns false when the ring
+ * is not open or full. Caller holds data_tx_lock; the doorbell is rung.
+ */
+static bool awdl_tr_post(struct centauri_t6050_wifi *wifi, unsigned int i,
+			 struct sk_buff *skb)
+{
+	struct awdl_tr *tr = &wifi->awdl_tr[i];
+	unsigned int id = AWDL_TR_FIRST + i, buffer;
+	u32 offset;
+	unsigned int length = skb->len + AWDL_LLC_HLEN;
+	u16 post, next;
+	u8 *descriptor, *data;
+	u8 eth[ETH_HLEN];
+
+	lockdep_assert_held(&wifi->data_tx_lock);
+	if (READ_ONCE(wifi->command_failed) || READ_ONCE(wifi->tx_paused) ||
+	    !data_ready(wifi, AWDL_TR_BIT(i)) ||
+	    !data_ready(wifi, AWDL_TX_CR_BIT) || skb->len < ETH_HLEN ||
+	    length > BUFFER_SIZE)
+		return false;
+	post = index_read(wifi, 3, id);
+	if (post >= AWDL_TR_SLOTS)
+		return false;
+	next = (post + 1) % AWDL_TR_SLOTS;
+	buffer = post % AWDL_TR_BUFFERS;
+	if (tr->busy[buffer] || next == index_read(wifi, 1, id))
+		return false;
+	offset = AWDL_TX_BUFFER + (i * AWDL_TR_BUFFERS + buffer) * BUFFER_SIZE;
+	data = wifi->a.window + offset;
+	if (skb_copy_bits(skb, 0, eth, ETH_HLEN) ||
+	    skb_copy_bits(skb, ETH_HLEN, data + AWDL_FRAME_HLEN,
+			  skb->len - ETH_HLEN))
+		return false;
+	awdl_tx_header(data, eth, skb->len, tr->sequence++);
+	descriptor = wifi->a.window + AWDL_TR_OFFSET + i * AWDL_TR_SPAN +
+		     post * 32;
+	memset(descriptor, 0, 32);
+	put_unaligned_le32(3 | (length << 8), descriptor);
+	put_unaligned_le64(wifi->a.window_dma + offset, descriptor + 4);
+	put_unaligned_le16(post + 1, descriptor + 12);
+	/* As the station's: relative lifetime (6 << 27), prepare(4) at 15 */
+	put_unaligned_le64(6ULL << 27 | 4ULL << 15, descriptor + 16);
+	put_unaligned_le64(2000000, descriptor + 24);
+	tr->busy[buffer] = true;
+	tr->length[buffer] = length;
+	tr->submitted++;
+	dma_wmb();
+	index_write(wifi, 3, id, next);
+	dma_wmb();
+	writel(1, wifi->a.bar + 0x1030);
+	return true;
+}
+
+/*
  * awdl: open AWDL's TX completion ring and TX ring @i bound to @mac (NULL:
  * the multicast ring). Caller holds wifi->lock.
  */
@@ -1272,7 +1412,7 @@ static int rx_poll(struct napi_struct *napi, int budget)
 {
 	struct centauri_t6050_wifi *wifi =
 		container_of(napi, struct centauri_t6050_wifi, rx_napi);
-	struct sk_buff_head frames;
+	struct sk_buff_head frames, awdl_frames;
 	struct sk_buff *skb;
 	int done;
 
@@ -1294,11 +1434,13 @@ static int rx_poll(struct napi_struct *napi, int budget)
 	spin_unlock(&wifi->data_tx_lock);
 
 	__skb_queue_head_init(&frames);
+	__skb_queue_head_init(&awdl_frames);
 	spin_lock(&wifi->data_rx_lock);
 	done = data_rx_collect(wifi, napi, budget, &frames);
 	if (done)
 		ps_note(wifi, &wifi->ps_rx, done);
 	drain_awdl_rx(wifi);
+	skb_queue_splice_init(&wifi->awdl_rx_frames, &awdl_frames);
 	spin_unlock(&wifi->data_rx_lock);
 	/*
 	 * Outside the lock: a frame's delivery may transmit (a TCP ACK), which
@@ -1306,6 +1448,9 @@ static int rx_poll(struct napi_struct *napi, int budget)
 	 */
 	while ((skb = __skb_dequeue(&frames)))
 		napi_gro_receive(napi, skb);
+	/* awdl0's: removing it waits for this poll (synchronize_net()) */
+	while ((skb = __skb_dequeue(&awdl_frames)))
+		netif_receive_skb(skb);
 	if (done < budget)
 		napi_complete_done(napi, done);
 	return done;
@@ -1328,6 +1473,7 @@ static void data_rx_schedule(struct centauri_t6050_wifi *wifi)
 static void data_kick(struct centauri_t6050_wifi *wifi)
 {
 	struct sk_buff_head none;
+	struct sk_buff *skb;
 
 	spin_lock_bh(&wifi->data_tx_lock);
 	data_tx_run(wifi, false);
@@ -1340,10 +1486,20 @@ static void data_kick(struct centauri_t6050_wifi *wifi)
 		return;
 	}
 	__skb_queue_head_init(&none);
-	spin_lock_bh(&wifi->data_rx_lock);
+	/*
+	 * awdl0's frames still go up: AWDL does not need wlan0 up. With bottom
+	 * halves off throughout, so that removing awdl0 (synchronize_net())
+	 * waits for them.
+	 */
+	local_bh_disable();
+	spin_lock(&wifi->data_rx_lock);
 	data_rx_collect(wifi, NULL, DATA_RX_SLOTS - 1, &none);
 	drain_awdl_rx(wifi);
-	spin_unlock_bh(&wifi->data_rx_lock);
+	skb_queue_splice_init(&wifi->awdl_rx_frames, &none);
+	spin_unlock(&wifi->data_rx_lock);
+	while ((skb = __skb_dequeue(&none)))
+		netif_rx(skb);
+	local_bh_enable();
 }
 
 /*
@@ -1692,6 +1848,13 @@ static void drain(struct centauri_t6050_wifi *wifi)
 				if (READ_ONCE(aci_debug))
 					aci_event_record(wifi, packet, size,
 							 command, status);
+				if (packet[ACI_HDR_IFIDX] == AWDL_HW_INDEX &&
+				    command == AWDL_EVENT_AW &&
+				    size >= 24 + AWDL_AW_SIZE) {
+					memcpy(wifi->awdl_aw, packet + 24,
+					       AWDL_AW_SIZE);
+					wifi->awdl_aw_count++;
+				}
 				/*
 				 * Once the probe has used interface 1, 2 or 4,
 				 * an event naming another interface is not
@@ -4043,6 +4206,9 @@ int centauri_t6050_wifi_suspend(struct centauri_t6050 *c)
 
 	if (!wifi)
 		return 0;
+	/* awdl: AWDL does not sleep with the station; stop it and remove awdl0 */
+	cancel_work_sync(&wifi->awdl_work);
+	awdl_destroy(wifi, true);
 	ret = alpha_suspend(c, wifi);
 	if (ret)
 		ps_restart(wifi);
@@ -4265,6 +4431,11 @@ static int net_stop(struct net_device *netdev)
 	napi_disable(&wifi->rx_napi);
 	/* A poll cut short by the disable can leave frames: repost them. */
 	data_kick(wifi);
+	/* awdl: AWDL goes down with the station (it shares its rings). */
+	if (READ_ONCE(wifi->awdl_dev)) {
+		set_bit(AWDL_F_DESTROY, &wifi->awdl_flags);
+		schedule_work(&wifi->awdl_work);
+	}
 	return 0;
 }
 
@@ -4403,6 +4574,249 @@ static const struct net_device_ops net_ops = {
 	.ndo_start_xmit = net_transmit,
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_set_mac_address = net_set_mac_address,
+};
+
+/*
+ * awdl: awdl0, the AWDL interface as an Ethernet device. The firmware's AWDL
+ * interface is driven by the ACI probe (debugfs aci): its configure creates
+ * awdl0, its start puts the carrier on, its stop removes awdl0.
+ */
+#define AWDL_MTU 1484 /* as macOS's awdl0 and brcmfmac's */
+
+static netdev_tx_t awdl_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+	struct centauri_t6050_wifi *wifi =
+		*(struct centauri_t6050_wifi **)netdev_priv(dev);
+	unsigned int length = skb->len;
+	int level = READ_ONCE(awdl);
+	bool sent = false;
+
+	if (READ_ONCE(wifi->stopping) || !READ_ONCE(wifi->awdl_started) ||
+	    length < ETH_HLEN || length + AWDL_LLC_HLEN > BUFFER_SIZE)
+		goto drop;
+	if (!data_tx_lock_xmit(wifi))
+		return NETDEV_TX_BUSY;
+	if (is_multicast_ether_addr(skb->data)) {
+		if (level >= AWDL_TX_MC)
+			sent = awdl_tr_post(wifi, AWDL_TR_MC, skb);
+		if (!sent)
+			wifi->awdl_tr[AWDL_TR_MC].dropped++;
+	}
+	if (sent) {
+		dev->stats.tx_packets++;
+		dev->stats.tx_bytes += length;
+	}
+	spin_unlock(&wifi->data_tx_lock);
+	if (sent) {
+		dev_consume_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+drop:
+	dev->stats.tx_dropped++;
+	dev_kfree_skb_any(skb);
+	return NETDEV_TX_OK;
+}
+
+static const struct net_device_ops awdl_netdev_ops = {
+	.ndo_start_xmit = awdl_xmit,
+	.ndo_validate_addr = eth_validate_addr,
+};
+
+/*
+ * Remove awdl0. With @stop, stop the firmware's AWDL interface first if it
+ * runs (the probe's stop already did, a halt or removal needs none).
+ */
+static void awdl_destroy(struct centauri_t6050_wifi *wifi, bool stop)
+{
+	struct net_device *dev;
+	int ret;
+
+	mutex_lock(&wifi->awdl_mutex);
+	dev = wifi->awdl_dev;
+	if (!dev)
+		goto out;
+	spin_lock_bh(&wifi->data_rx_lock);
+	WRITE_ONCE(wifi->awdl_dev, NULL);
+	__skb_queue_purge(&wifi->awdl_rx_frames);
+	spin_unlock_bh(&wifi->data_rx_lock);
+	/* Also a barrier: a wifi->lock holder that saw awdl0 is done with it. */
+	mutex_lock(&wifi->lock);
+	if (stop && wifi->awdl_started && !READ_ONCE(wifi->stopping) &&
+	    !wifi->command_failed && wifi->configured) {
+		const u8 payload[5] = {};
+
+		wifi->command_ifidx = AWDL_HW_INDEX;
+		ret = command(wifi, 3, payload, sizeof(payload));
+		wifi->command_ifidx = ACI_IF_STATION;
+		dev_info(&wifi->control->pdev->dev, "AWDL: interface stopped: %d\n",
+			 ret);
+	}
+	WRITE_ONCE(wifi->awdl_started, false);
+	mutex_unlock(&wifi->lock);
+	/* RX: the frames in flight to it were taken under data_rx_lock */
+	synchronize_net();
+	dev_info(&wifi->control->pdev->dev, "AWDL: %s removed\n", dev->name);
+	unregister_netdev(dev);
+	free_netdev(dev);
+out:
+	mutex_unlock(&wifi->awdl_mutex);
+}
+
+/* Create awdl0 with @addr, the address the firmware's AWDL interface has. */
+static int awdl_create(struct centauri_t6050_wifi *wifi, const u8 *addr)
+{
+	struct net_device *dev;
+	int ret;
+
+	if (!is_valid_ether_addr(addr))
+		return -EINVAL;
+	mutex_lock(&wifi->awdl_mutex);
+	dev = wifi->awdl_dev;
+	if (dev && ether_addr_equal(dev->dev_addr, addr)) {
+		mutex_unlock(&wifi->awdl_mutex);
+		return 0;
+	}
+	mutex_unlock(&wifi->awdl_mutex);
+	/* Configured again with another address: a new awdl0 */
+	awdl_destroy(wifi, false);
+	mutex_lock(&wifi->awdl_mutex);
+	ret = -EBUSY;
+	if (READ_ONCE(wifi->stopping) || wifi->awdl_dev)
+		goto out;
+	ret = -ENOMEM;
+	dev = alloc_etherdev(sizeof(struct centauri_t6050_wifi *));
+	if (!dev)
+		goto out;
+	*(struct centauri_t6050_wifi **)netdev_priv(dev) = wifi;
+	strscpy(dev->name, "awdl%d", IFNAMSIZ);
+	dev->netdev_ops = &awdl_netdev_ops;
+	eth_hw_addr_set(dev, addr);
+	dev->min_mtu = 1280;
+	dev->max_mtu = BUFFER_SIZE - AWDL_FRAME_HLEN;
+	dev->mtu = AWDL_MTU;
+	/* TX copies the frame into its slot (skb_copy_bits()): paged is fine */
+	dev->hw_features = NETIF_F_SG;
+	dev->features = NETIF_F_SG;
+	SET_NETDEV_DEV(dev, &wifi->control->pdev->dev);
+	netif_carrier_off(dev);
+	ret = register_netdev(dev);
+	if (ret) {
+		free_netdev(dev);
+		goto out;
+	}
+	mutex_lock(&wifi->lock);
+	spin_lock_bh(&wifi->data_rx_lock);
+	WRITE_ONCE(wifi->awdl_dev, dev);
+	spin_unlock_bh(&wifi->data_rx_lock);
+	if (wifi->awdl_started)
+		netif_carrier_on(dev);
+	mutex_unlock(&wifi->lock);
+	dev_info(&wifi->control->pdev->dev, "AWDL: %s as %pM (awdl=%d)\n",
+		 dev->name, addr, READ_ONCE(awdl));
+out:
+	mutex_unlock(&wifi->awdl_mutex);
+	return ret;
+}
+
+static void awdl_worker(struct work_struct *work)
+{
+	struct centauri_t6050_wifi *wifi =
+		container_of(work, struct centauri_t6050_wifi, awdl_work);
+
+	if (test_and_clear_bit(AWDL_F_DESTROY, &wifi->awdl_flags))
+		awdl_destroy(wifi, true);
+}
+
+/* debugfs awdl: the state of awdl0, its rings and the AW events. */
+static int awdl_show(struct seq_file *s, void *unused)
+{
+	struct centauri_t6050_wifi *wifi = s->private;
+	struct net_device *dev;
+	u32 open;
+
+	mutex_lock(&wifi->awdl_mutex);
+	mutex_lock(&wifi->lock);
+	dev = wifi->awdl_dev;
+	open = wifi->data_rings_open;
+	seq_printf(s, "awdl=%d aci_debug=%d started=%d dev=%s addr=%pM carrier=%d up=%d\n",
+		   READ_ONCE(awdl), READ_ONCE(aci_debug), wifi->awdl_started,
+		   dev ? dev->name : "none", dev ? dev->dev_addr : NULL,
+		   dev ? netif_carrier_ok(dev) : 0, dev ? netif_running(dev) : 0);
+	seq_printf(s, "rings: RX CR %u %s, TX CR %u %s\n", AWDL_RX_CR,
+		   open & BIT(AWDL_RX_BIT) ? "open" : "closed", AWDL_TX_CR,
+		   open & BIT(AWDL_TX_CR_BIT) ? "open" : "closed");
+	seq_printf(s, "rx: ring %u frames %u bad %u; on the station's ring %u; not AWDL-framed %u\n",
+		   AWDL_RX_CR, wifi->awdl_rx_received, wifi->awdl_rx_bad,
+		   wifi->awdl_rx_station_ring, wifi->awdl_rx_unframed);
+	if (dev)
+		seq_printf(s, "%s: rx %lu packets %lu bytes %lu dropped %lu errors; tx %lu packets %lu bytes %lu dropped\n",
+			   dev->name, dev->stats.rx_packets, dev->stats.rx_bytes,
+			   dev->stats.rx_dropped, dev->stats.rx_errors,
+			   dev->stats.tx_packets, dev->stats.tx_bytes,
+			   dev->stats.tx_dropped);
+	for (unsigned int i = 0; i < AWDL_TR_COUNT; i++) {
+		u32 submitted, completed, failed, dropped;
+		u8 mac[ETH_ALEN];
+
+		if (!(open & BIT(AWDL_TR_BIT(i))))
+			continue;
+		spin_lock_bh(&wifi->data_tx_lock);
+		memcpy(mac, wifi->awdl_tr[i].mac, ETH_ALEN);
+		submitted = wifi->awdl_tr[i].submitted;
+		completed = wifi->awdl_tr[i].completed;
+		failed = wifi->awdl_tr[i].failed;
+		dropped = wifi->awdl_tr[i].dropped;
+		spin_unlock_bh(&wifi->data_tx_lock);
+		seq_printf(s, "tx ring %u %pM: submitted %u completed %u failed %u dropped %u\n",
+			   AWDL_TR_FIRST + i, mac, submitted, completed, failed,
+			   dropped);
+	}
+	seq_printf(s, "tx completions refused %u\n", wifi->awdl_tx_bad);
+	if (wifi->awdl_aw_count)
+		seq_printf(s, "aw: %u events; last: kind %u sequence %u channel %u master %pM sync %pM\n",
+			   wifi->awdl_aw_count, wifi->awdl_aw[AWDL_AW_KIND],
+			   get_unaligned_le16(wifi->awdl_aw + AWDL_AW_SEQUENCE),
+			   wifi->awdl_aw[AWDL_AW_CHANNEL],
+			   wifi->awdl_aw + AWDL_AW_MASTER,
+			   wifi->awdl_aw + AWDL_AW_SYNC);
+	mutex_unlock(&wifi->lock);
+	mutex_unlock(&wifi->awdl_mutex);
+	return 0;
+}
+
+static int awdl_open_file(struct inode *inode, struct file *file)
+{
+	return single_open(file, awdl_show, inode->i_private);
+}
+
+/* debugfs awdl, write: "destroy" stops AWDL and removes awdl0. */
+static ssize_t awdl_write(struct file *file, const char __user *ubuf,
+			  size_t count, loff_t *ppos)
+{
+	struct centauri_t6050_wifi *wifi =
+		((struct seq_file *)file->private_data)->private;
+	char line[64];
+
+	if (count >= sizeof(line))
+		return -EINVAL;
+	if (copy_from_user(line, ubuf, count))
+		return -EFAULT;
+	line[count] = 0;
+	strim(line);
+	if (!strcmp(line, "destroy"))
+		awdl_destroy(wifi, true);
+	else
+		return -EINVAL;
+	return count;
+}
+
+static const struct file_operations awdl_fops = {
+	.owner = THIS_MODULE,
+	.open = awdl_open_file,
+	.read = seq_read,
+	.write = awdl_write,
+	.llseek = seq_lseek,
+	.release = single_release,
 };
 
 /*
@@ -4742,8 +5156,9 @@ static ssize_t aci_write(struct file *file, const char __user *ubuf,
 	u8 *buf;
 	size_t reply_size = REPLY_SIZE;
 	u32 id;
-	u8 ifidx;
+	u8 ifidx, awdl_mac[ETH_ALEN];
 	int ret, level;
+	bool awdl_make = false, awdl_remove = false;
 
 	if (!READ_ONCE(aci_debug))
 		return -EPERM;
@@ -4793,6 +5208,22 @@ static ssize_t aci_write(struct file *file, const char __user *ubuf,
 		wifi->command_ifidx = ACI_IF_STATION;
 		if (!ret && ifidx == 1 && id == 2)
 			wifi->aci_awdl_started = jiffies ?: 1;
+		/* awdl: configure makes awdl0, start brings it up, stop removes it */
+		if (!ret && ifidx == AWDL_HW_INDEX && level >= AWDL_RX) {
+			struct net_device *dev = READ_ONCE(wifi->awdl_dev);
+
+			if (id == 1 && count - 8 >= ETH_ALEN) {
+				awdl_make = true;
+				ether_addr_copy(awdl_mac, buf + 8);
+			} else if (id == 2) {
+				WRITE_ONCE(wifi->awdl_started, true);
+				if (dev)
+					netif_carrier_on(dev);
+			} else if (id == 3) {
+				WRITE_ONCE(wifi->awdl_started, false);
+				awdl_remove = true;
+			}
+		}
 		if (ret && ret != -EREMOTEIO)
 			reply_size = 0;
 	}
@@ -4806,6 +5237,14 @@ static ssize_t aci_write(struct file *file, const char __user *ubuf,
 		 ifidx, id, ret, ret ? wifi->reply_status : 0, reply_size);
 	mutex_unlock(&wifi->lock);
 	kfree(buf);
+	if (awdl_make) {
+		ret = awdl_create(wifi, awdl_mac);
+		if (ret)
+			dev_warn(&wifi->control->pdev->dev,
+				 "AWDL: awdl0 not created: %d\n", ret);
+	}
+	if (awdl_remove)
+		awdl_destroy(wifi, false);
 	return count;
 }
 
@@ -4865,6 +5304,9 @@ int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 		return -ENOMEM;
 	wifi->control = c;
 	mutex_init(&wifi->lock);
+	mutex_init(&wifi->awdl_mutex);
+	INIT_WORK(&wifi->awdl_work, awdl_worker);
+	skb_queue_head_init(&wifi->awdl_rx_frames);
 	spin_lock_init(&wifi->data_rx_lock);
 	spin_lock_init(&wifi->data_tx_lock);
 	skb_queue_head_init(&wifi->data_tx_queue);
@@ -4972,6 +5414,8 @@ int centauri_t6050_wifi_register(struct centauri_t6050 *c)
 			    &aci_events_fops);
 	debugfs_create_file("aci_frames", 0400, wifi->wiphy->debugfsdir, wifi,
 			    &aci_frames_fops);
+	debugfs_create_file("awdl", 0600, wifi->wiphy->debugfsdir, wifi,
+			    &awdl_fops);
 	rtnl_lock();
 	channels_apply(wifi);
 	rtnl_unlock();
@@ -5044,6 +5488,12 @@ void centauri_t6050_wifi_unregister(struct centauri_t6050 *c)
 		synchronize_irq(pci_irq_vector(c->alpha_irqs.pdev, i));
 	if (wifi->netdev && wifi->netdev->reg_state == NETREG_REGISTERED)
 		netif_tx_disable(wifi->netdev);
+	/*
+	 * awdl0 first (its frames ride wlan0's rings), without stopping AWDL:
+	 * the firmware goes with this.
+	 */
+	cancel_work_sync(&wifi->awdl_work);
+	awdl_destroy(wifi, false);
 
 	cancel_scan(wifi);
 	cancel_work_sync(&wifi->connect_work);
@@ -5066,6 +5516,8 @@ void centauri_t6050_wifi_unregister(struct centauri_t6050 *c)
 	 */
 	cancel_delayed_work_sync(&wifi->ps_work);
 	cancel_work_sync(&wifi->link_work);
+	cancel_work_sync(&wifi->awdl_work);
+	skb_queue_purge(&wifi->awdl_rx_frames);
 	if (wifi->wiphy)
 		wiphy_free(wifi->wiphy);
 	if (wifi->netdev)

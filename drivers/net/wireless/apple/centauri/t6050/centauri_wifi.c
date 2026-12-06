@@ -177,6 +177,7 @@ MODULE_PARM_DESC(awdl_ring_ac,
 #define AWDL_SYNC_FIRST (HZ / 2)
 #define AWDL_SYNC_PERIOD (HZ / 2)
 #define AWDL_SYNC_FRESH HZ
+#define AWDL_SYNC_KEEP (4 * HZ)
 #define AWDL_SYNC_AGE (HZ / 4)
 #define AWDL_SYNC_GAP (2 * HZ)
 #define AWDL_SYNC_RETRY (5 * HZ)
@@ -4880,6 +4881,11 @@ static const struct ethtool_ops centauri_ethtool_ops = {
 	.get_drvinfo = cfg80211_get_drvinfo,
 };
 
+/* awdl0: the carrier (AWDL started) for NetworkManager and friends */
+static const struct ethtool_ops awdl_ethtool_ops = {
+	.get_link = ethtool_op_get_link,
+};
+
 static const struct net_device_ops net_ops = {
 	.ndo_open = net_open,
 	.ndo_stop = net_stop,
@@ -5068,6 +5074,7 @@ static int awdl_create(struct centauri_t6050_wifi *wifi, const u8 *addr)
 		goto out;
 	*(struct centauri_t6050_wifi **)netdev_priv(dev) = wifi;
 	dev->netdev_ops = &awdl_netdev_ops;
+	dev->ethtool_ops = &awdl_ethtool_ops;
 	eth_hw_addr_set(dev, addr);
 	dev->min_mtu = 1280;
 	dev->max_mtu = BUFFER_SIZE - AWDL_FRAME_HLEN;
@@ -5253,7 +5260,8 @@ static bool awdl_links_run(struct centauri_t6050_wifi *wifi)
  * the last AWDL_SYNC_FRESH. The master is the one with the highest metric
  * the peers name (ties: the higher address), never ourselves; the parent is
  * that master when it is heard, else the peer closest to it, then the
- * loudest. A parent debugfs forced wins while it is heard. Unlike macOS,
+ * loudest; the parent already followed stays while it is heard and in the
+ * same tree. A parent debugfs forced wins while it is heard. Unlike macOS,
  * our own metric is not compared: this test mode always joins the peers'
  * tree (one host running it at a time). Caller holds wifi->lock.
  */
@@ -5290,6 +5298,22 @@ static const struct awdl_peer *awdl_sync_parent(struct centauri_t6050_wifi *wifi
 	}
 	if (!have)
 		return NULL;
+	/*
+	 * Keep the parent we follow while it is heard (AWDL_SYNC_KEEP) and
+	 * still in this tree. The master is heard only now and then: choosing
+	 * afresh each time made the parent swap between it and a peer of
+	 * distance 1 every 2-6 s (airdrop-13), each swap a new timing for the
+	 * firmware, and a peer's unicast then missed our windows.
+	 */
+	for (i = 0; wifi->awdl_sync_count && i < AWDL_PEERS; i++) {
+		const struct awdl_peer *p = &wifi->awdl_peers[i];
+
+		if (p->frames && p->sync_seen &&
+		    ether_addr_equal(p->mac, wifi->awdl_parent) &&
+		    ether_addr_equal(p->sync.master, root) &&
+		    time_before(jiffies, p->sync_seen + AWDL_SYNC_KEEP))
+			return p;
+	}
 	for (i = 0; i < AWDL_PEERS; i++) {
 		const struct awdl_peer *p = &wifi->awdl_peers[i];
 

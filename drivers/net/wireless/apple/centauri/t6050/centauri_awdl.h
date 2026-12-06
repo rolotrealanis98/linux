@@ -374,13 +374,13 @@ static inline bool awdl_sync_tlv(struct awdl_sync_info *info, u8 type,
 		info->presence = v[AWDL_SYNC_PRESENCE];
 		info->aw_sequence = get_unaligned_le16(v + AWDL_SYNC_AW_SEQUENCE);
 		if (!info->election)
-			ether_addr_copy(info->master, v + AWDL_SYNC_MASTER);
+			memcpy(info->master, v + AWDL_SYNC_MASTER, ETH_ALEN);
 		return true;
 	case AWDL_AIR_ELECTION_V2:
 		if (len < AWDL_ELECT2_MIN)
 			return false;
-		ether_addr_copy(info->master, v);
-		info->distance = get_unaligned_le32(v + 16);
+		memcpy(info->master, v, ETH_ALEN);
+		info->distance = min_t(u32, get_unaligned_le32(v + 16), 254);
 		info->master_metric = get_unaligned_le32(v + 20);
 		info->election = 2;
 		return false;
@@ -388,8 +388,8 @@ static inline bool awdl_sync_tlv(struct awdl_sync_info *info, u8 type,
 		/* v2 wins when a frame has both */
 		if (len < AWDL_ELECT_MIN || info->election == 2)
 			return false;
-		ether_addr_copy(info->master, v + 5);
-		info->distance = v[3];
+		memcpy(info->master, v + 5, ETH_ALEN);
+		info->distance = min_t(u8, v[3], 254);
 		info->master_metric = get_unaligned_le32(v + 11);
 		info->election = 1;
 		return false;
@@ -417,9 +417,10 @@ static inline void awdl_election_extra(u8 *out, const u8 *parent,
 {
 	out[8] = 1;
 	out[9] = 2;
-	ether_addr_copy(out + 10, parent);
+	memcpy(out + 10, parent, ETH_ALEN);
 	out[16] = 1;
 	put_unaligned_le32(p->tsf, out + 17);
+	/* macOS: a u16 (advert +4) stored as a u32 */
 	put_unaligned_le32(p->tx_delay & 0xffff, out + 21);
 	put_unaligned_le16(p->tx_counter, out + 25);
 	put_unaligned_le16(p->aw_period, out + 27);
@@ -434,7 +435,7 @@ static inline void awdl_election(u8 *out, const struct awdl_sync_info *p,
 {
 	memset(out, 0, AWDL_ELECTION_SIZE);
 	out[3] = p->distance + 1;
-	ether_addr_copy(out + 5, p->master);
+	memcpy(out + 5, p->master, ETH_ALEN);
 	put_unaligned_le32(p->master_metric, out + 11);
 	put_unaligned_le32(self_metric, out + 15);
 }

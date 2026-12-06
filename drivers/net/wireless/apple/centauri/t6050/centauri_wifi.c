@@ -97,6 +97,24 @@ MODULE_PARM_DESC(aci_debug,
 		 "Allow the debugfs aci firmware command probe (AWDL/NAN/AP interfaces) and log events to aci_events; 0 = off (default)");
 
 /*
+ * aci_debug, airdrop-9 experiment 1 arm E: before the probe configures
+ * interface 1, open an RX completion ring bound to it, as macOS does for
+ * every interface at power-on (AppleWLANDataRxSubmissionQueue::
+ * attachCompletionRings; the ring-open trailer's second byte is the
+ * interface's hardware index, 1 for AWDL). It shares the RX free-buffer
+ * ring 12 with the station. Its frames are counted, the first ones logged,
+ * and the buffers given back; nothing goes up the stack.
+ */
+static bool awdl_rx_ring;
+module_param(awdl_rx_ring, bool, 0644);
+MODULE_PARM_DESC(awdl_rx_ring,
+		 "aci_debug only: open an RX completion ring for the AWDL interface before the probe configures it; 0 = off (default)");
+#define AWDL_RX_CR 18
+#define AWDL_RX_VECTOR 210
+#define AWDL_RX_OFFSET 0x260000
+#define AWDL_RX_BIT 6
+
+/*
  * The ACI header: interface index at 0x0d (macOS 27.3 WLANACIAdapter: station 0, AWDL 1, NAN 2,
  * hotspot/soft AP 4 in ACIHotspotAdapter).
  */
@@ -280,6 +298,7 @@ struct centauri_t6050_wifi {
 	bool aci_halt_logged;
 	u8 data_rx_bad_entry[32];
 	u32 data_rx_bad_first_tail;
+	u32 awdl_rx_received, awdl_rx_bad;
 };
 
 static int query_link_status(struct centauri_t6050_wifi *wifi);
@@ -760,11 +779,84 @@ static int data_rx_collect(struct centauri_t6050_wifi *wifi,
 	return processed;
 }
 
-/* Whether the data RX completion ring holds frames; a hint, without a lock. */
+/*
+ * Whether the data RX completion ring (or, with awdl_rx_ring, the AWDL one) holds frames; a
+ * hint, without a lock.
+ */
 static bool data_rx_pending(struct centauri_t6050_wifi *wifi)
 {
-	return (READ_ONCE(wifi->data_rings_open) & BIT(4)) &&
-	       index_read(wifi, 0, 207) != index_read(wifi, 2, 207);
+	u32 open = READ_ONCE(wifi->data_rings_open);
+
+	return (open & BIT(4)) &&
+	       (index_read(wifi, 0, 207) != index_read(wifi, 2, 207) ||
+		((open & BIT(AWDL_RX_BIT)) &&
+		 index_read(wifi, 0, AWDL_RX_VECTOR) != index_read(wifi, 2, AWDL_RX_VECTOR)));
+}
+
+/*
+ * aci_debug, awdl_rx_ring: consume the AWDL RX completion ring, give the buffers back to ring 12.
+ * Caller holds data_rx_lock: ring 12 is the station's RX free ring too (data_rx_collect()).
+ */
+static void drain_awdl_rx(struct centauri_t6050_wifi *wifi)
+{
+	u16 head, tail, post;
+	unsigned int processed = 0;
+
+	lockdep_assert_held(&wifi->data_rx_lock);
+	if (!(READ_ONCE(wifi->data_rings_open) & BIT(4)) ||
+	    !data_ready(wifi, AWDL_RX_BIT))
+		return;
+	head = index_read(wifi, 0, AWDL_RX_VECTOR);
+	tail = index_read(wifi, 2, AWDL_RX_VECTOR);
+	post = index_read(wifi, 3, 12);
+	if (head >= DATA_RX_SLOTS || tail >= DATA_RX_SLOTS ||
+	    post >= DATA_RX_SLOTS) {
+		wifi->awdl_rx_bad++;
+		return;
+	}
+	dma_rmb();
+	while (tail != head && processed < (DATA_RX_SLOTS - 1)) {
+		u8 *completion = wifi->a.window + AWDL_RX_OFFSET + tail * 32;
+		u32 header = get_unaligned_le32(completion);
+		u32 info = get_unaligned_le32(completion + 4);
+		u16 cookie = info & 0xffff, length = info >> 16;
+		u16 next = (post + 1) % DATA_RX_SLOTS;
+		u8 *descriptor;
+		u32 buffer;
+
+		if ((header >> 16) != 12 || !cookie ||
+		    cookie > (DATA_RX_SLOTS - 1) || length > 4096) {
+			if (!wifi->awdl_rx_bad)
+				dev_info(&wifi->control->pdev->dev,
+					 "AWDL RX completion %u refused: %32ph\n",
+					 tail, completion);
+			wifi->awdl_rx_bad++;
+			break;
+		}
+		if (next == index_read(wifi, 1, 12))
+			break;
+		buffer = DATA_RX_BUFFER + (cookie - 1) * 4096;
+		if (wifi->awdl_rx_received < 8)
+			dev_info(&wifi->control->pdev->dev,
+				 "AWDL RX %u: length %u completion %32ph data %32ph\n",
+				 wifi->awdl_rx_received, length, completion,
+				 wifi->a.window + buffer);
+		wifi->awdl_rx_received++;
+		descriptor = wifi->a.window + 0x520000 + post * 16;
+		put_unaligned_le32(1 | (4096 << 8), descriptor);
+		put_unaligned_le64(wifi->a.window_dma + buffer, descriptor + 4);
+		put_unaligned_le32(cookie, descriptor + 12);
+		tail = (tail + 1) % DATA_RX_SLOTS;
+		post = next;
+		processed++;
+	}
+	if (processed) {
+		dma_wmb();
+		index_write(wifi, 2, AWDL_RX_VECTOR, tail);
+		index_write(wifi, 3, 12, post);
+		dma_wmb();
+		writel(1, wifi->a.bar + 0x1050);
+	}
 }
 
 static bool data_tx_completion_span(u16 cookie, u16 wire_count, u8 flags,
@@ -1038,6 +1130,7 @@ static int rx_poll(struct napi_struct *napi, int budget)
 	done = data_rx_collect(wifi, napi, budget, &frames);
 	if (done)
 		ps_note(wifi, &wifi->ps_rx, done);
+	drain_awdl_rx(wifi);
 	spin_unlock(&wifi->data_rx_lock);
 	/*
 	 * Outside the lock: a frame's delivery may transmit (a TCP ACK), which
@@ -1080,6 +1173,7 @@ static void data_kick(struct centauri_t6050_wifi *wifi)
 	__skb_queue_head_init(&none);
 	spin_lock_bh(&wifi->data_rx_lock);
 	data_rx_collect(wifi, NULL, DATA_RX_SLOTS - 1, &none);
+	drain_awdl_rx(wifi);
 	spin_unlock_bh(&wifi->data_rx_lock);
 }
 
@@ -1347,6 +1441,13 @@ static void aci_halt_log(struct centauri_t6050_wifi *wifi, u32 stage)
 		 wifi->data_rx_bad_entry, wifi->data_tx_submitted,
 		 wifi->data_tx_completed, wifi->data_tx_failed,
 		 wifi->data_tx_bad);
+	dev_info(dev,
+		 "AWDL halt study: AWDL RX CR %u (%s) head %u tail %u, received %u bad %u\n",
+		 AWDL_RX_CR,
+		 wifi->data_rings_open & BIT(AWDL_RX_BIT) ? "open" : "not open",
+		 index_read(wifi, 0, AWDL_RX_VECTOR),
+		 index_read(wifi, 2, AWDL_RX_VECTOR), wifi->awdl_rx_received,
+		 wifi->awdl_rx_bad);
 	first = wifi->aci_event_count > 8 ? wifi->aci_event_count - 8 : 0;
 	for (i = first; i < wifi->aci_event_count; i++) {
 		const struct aci_event_record *e =
@@ -4157,6 +4258,13 @@ static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
 		bit = 2;
 		doorbell = 11;
 		irq = DATA_RX_VECTOR;
+	} else if (id == AWDL_RX_CR) {
+		vector = AWDL_RX_VECTOR;
+		offset = AWDL_RX_OFFSET;
+		size = DATA_RX_SLOTS;
+		bit = AWDL_RX_BIT;
+		doorbell = 11;
+		irq = DATA_RX_VECTOR;
 	} else if (id == 24 || id == 25 || id == 12) {
 		transfer = true;
 		vector = id;
@@ -4196,7 +4304,11 @@ static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
 		put_unaligned_le16(irq, message + 0x24);
 	} else {
 		put_unaligned_le16(size, message + 0x10);
-		put_unaligned_le16(id == 15 ? 12 : 0xffff, message + 0x12);
+		put_unaligned_le16(id == 15 || id == AWDL_RX_CR ? 12 : 0xffff,
+				   message + 0x12);
+		/* Client data: byte 1 = the interface's hardware index */
+		if (id == AWDL_RX_CR)
+			message[0x2c + 1] = 1;
 		put_unaligned_le16(doorbell, message + 0x14);
 		put_unaligned_le32(1, message + 0x18);
 		put_unaligned_le16(irq, message + 0x1c);
@@ -4231,7 +4343,8 @@ static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
 	 * Publish the ring to the data paths only now, under their lock, so
 	 * that they never see it before it is set up.
 	 */
-	lock = bit == 2 || bit == 4 ? &wifi->data_rx_lock : &wifi->data_tx_lock;
+	lock = bit == 2 || bit == 4 || bit == AWDL_RX_BIT ? &wifi->data_rx_lock :
+							     &wifi->data_tx_lock;
 	spin_lock_bh(lock);
 	WRITE_ONCE(wifi->data_rings_open, wifi->data_rings_open | BIT(bit));
 	spin_unlock_bh(lock);
@@ -4443,9 +4556,18 @@ static ssize_t aci_write(struct file *file, const char __user *ubuf,
 	} else {
 		if (ifidx != ACI_IF_STATION)
 			wifi->aci_other_if = true;
+		ret = 0;
+		if (ifidx == 1 && id == 1 && READ_ONCE(awdl_rx_ring)) {
+			ret = data_ring_open(wifi, AWDL_RX_CR);
+			dev_info(&wifi->control->pdev->dev,
+				 "ACI probe: AWDL RX completion ring %u (vector %u, interface 1): %d\n",
+				 AWDL_RX_CR, AWDL_RX_VECTOR, ret);
+		}
 		wifi->command_ifidx = ifidx;
-		ret = command_reply(wifi, id, buf + 8, count - 8,
-				    wifi->aci_result + 8, &reply_size, NULL);
+		if (!ret)
+			ret = command_reply(wifi, id, buf + 8, count - 8,
+					    wifi->aci_result + 8, &reply_size,
+					    NULL);
 		wifi->command_ifidx = ACI_IF_STATION;
 		if (!ret && ifidx == 1 && id == 2)
 			wifi->aci_awdl_started = jiffies ?: 1;

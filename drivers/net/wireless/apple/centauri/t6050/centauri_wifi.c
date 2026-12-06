@@ -15,6 +15,8 @@
 #include <linux/workqueue.h>
 #include <net/cfg80211.h>
 #include <net/genetlink.h>
+#include <net/ndisc.h>
+#include <net/neighbour.h>
 #include <net/regulatory.h>
 #include <net/sock.h>
 #include "centauri_t6050.h"
@@ -151,6 +153,20 @@ static int awdl_sync = 1;
 module_param(awdl_sync, int, 0644);
 MODULE_PARM_DESC(awdl_sync,
 		 "awdl only: 1 = follow the peers' AWDL tree (host election, as macOS; default); 0 = off");
+/*
+ * awdl_neigh (awdl only): 1 (default) = keep a permanent IPv6 neighbour on
+ * awdl0 for every peer heard in the last AWDL_NEIGH_AGE, at its link-local
+ * address fe80::<EUI-64 of its MAC>, as macOS installs a static route and a
+ * permanent NDP entry for each AWDL peer. Apple peers do not answer our
+ * neighbour solicitations on AWDL (airdrop-13); without the entry nothing
+ * reaches them. 0 = off (userspace keeps them).
+ */
+static bool awdl_neigh = true;
+module_param(awdl_neigh, bool, 0644);
+MODULE_PARM_DESC(awdl_neigh,
+		 "awdl only: 1 = permanent IPv6 neighbours on awdl0 for the AWDL peers heard (as macOS; default); 0 = off");
+#define AWDL_NEIGH_AGE (120 * HZ)
+#define AWDL_NEIGHS 16
 static uint awdl_self_metric = 65;
 module_param(awdl_self_metric, uint, 0644);
 MODULE_PARM_DESC(awdl_self_metric,
@@ -507,6 +523,12 @@ struct centauri_t6050_wifi {
 	int awdl_sync_ret;
 	/* The last country cfg80211 named (wifi->lock), for the data path state */
 	u8 awdl_country[2];
+	/* awdl_neigh: the peers awdl0 keeps a neighbour for (awdl_mutex) */
+	struct {
+		u8 mac[ETH_ALEN];
+		unsigned long seen;
+	} awdl_neigh[AWDL_NEIGHS];
+	bool awdl_neigh_failed;
 };
 
 /* awdl_flags */
@@ -5162,6 +5184,9 @@ static void awdl_destroy(struct centauri_t6050_wifi *wifi, bool stop,
 	spin_unlock_bh(&wifi->data_tx_lock);
 	if (dev)
 		free_netdev(dev);
+	/* Its neighbours went with awdl0 */
+	memset(wifi->awdl_neigh, 0, sizeof(wifi->awdl_neigh));
+	wifi->awdl_neigh_failed = false;
 out:
 	mutex_unlock(&wifi->awdl_mutex);
 	if (notify)
@@ -5605,6 +5630,116 @@ static bool awdl_sync_run(struct centauri_t6050_wifi *wifi)
 	return true;
 }
 
+/*
+ * awdl_neigh: make or remove the permanent neighbour for peer @mac at
+ * fe80::<EUI-64 of @mac> on @dev. Returns 0 or -errno.
+ */
+static int awdl_neigh_set(struct net_device *dev, const u8 *mac, bool add)
+{
+#if IS_ENABLED(CONFIG_IPV6)
+	struct in6_addr addr = { .s6_addr = { 0xfe, 0x80 } };
+	struct neighbour *n;
+	int ret = 0;
+
+	addr.s6_addr[8] = mac[0] ^ 0x02;
+	addr.s6_addr[9] = mac[1];
+	addr.s6_addr[10] = mac[2];
+	addr.s6_addr[11] = 0xff;
+	addr.s6_addr[12] = 0xfe;
+	addr.s6_addr[13] = mac[3];
+	addr.s6_addr[14] = mac[4];
+	addr.s6_addr[15] = mac[5];
+	n = __neigh_lookup(&nd_tbl, &addr, dev, add);
+	if (!n)
+		return add ? -ENOMEM : 0;
+	if (!add)
+		ret = neigh_update(n, NULL, NUD_FAILED,
+				   NEIGH_UPDATE_F_OVERRIDE | NEIGH_UPDATE_F_ADMIN,
+				   0);
+	else if (!(READ_ONCE(n->nud_state) & NUD_PERMANENT) ||
+		 !ether_addr_equal(n->ha, mac))
+		ret = neigh_update(n, mac, NUD_PERMANENT,
+				   NEIGH_UPDATE_F_OVERRIDE | NEIGH_UPDATE_F_ADMIN,
+				   0);
+	neigh_release(n);
+	return ret;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+/*
+ * awdl_neigh: the peers heard in the last AWDL_NEIGH_AGE each have their
+ * neighbour on awdl0 while it is up (a down flushes them: they come back
+ * at the next run); a peer silent that long loses it. The peer table holds
+ * 8, this one AWDL_NEIGHS: a peer pushed out of the first keeps its entry
+ * until it ages out here.
+ */
+static void awdl_neigh_run(struct centauri_t6050_wifi *wifi)
+{
+	u8 macs[AWDL_PEERS][ETH_ALEN];
+	unsigned long seen[AWDL_PEERS];
+	struct net_device *dev;
+	unsigned int n = 0, i, j;
+
+	mutex_lock(&wifi->awdl_mutex);
+	dev = wifi->awdl_dev;
+	if (!dev || !READ_ONCE(awdl_neigh) || !netif_running(dev))
+		goto out;
+	mutex_lock(&wifi->lock);
+	for (i = 0; i < AWDL_PEERS; i++) {
+		if (!wifi->awdl_peers[i].frames ||
+		    !is_valid_ether_addr(wifi->awdl_peers[i].mac))
+			continue;
+		ether_addr_copy(macs[n], wifi->awdl_peers[i].mac);
+		seen[n++] = wifi->awdl_peers[i].seen;
+	}
+	mutex_unlock(&wifi->lock);
+	for (i = 0; i < n; i++) {
+		int slot = -1;
+
+		for (j = 0; j < AWDL_NEIGHS; j++) {
+			if (ether_addr_equal(wifi->awdl_neigh[j].mac, macs[i])) {
+				slot = j;
+				break;
+			}
+			if (slot < 0 || (!is_zero_ether_addr(wifi->awdl_neigh[slot].mac) &&
+					 (is_zero_ether_addr(wifi->awdl_neigh[j].mac) ||
+					  time_before(wifi->awdl_neigh[j].seen,
+						      wifi->awdl_neigh[slot].seen))))
+				slot = j;
+		}
+		if (!ether_addr_equal(wifi->awdl_neigh[slot].mac, macs[i])) {
+			/* The table is full: the peer heard longest ago goes */
+			if (!is_zero_ether_addr(wifi->awdl_neigh[slot].mac))
+				awdl_neigh_set(dev, wifi->awdl_neigh[slot].mac,
+					       false);
+			ether_addr_copy(wifi->awdl_neigh[slot].mac, macs[i]);
+		}
+		wifi->awdl_neigh[slot].seen = seen[i];
+	}
+	for (j = 0; j < AWDL_NEIGHS; j++) {
+		u8 *mac = wifi->awdl_neigh[j].mac;
+		int ret;
+
+		if (is_zero_ether_addr(mac))
+			continue;
+		if (time_after(jiffies, wifi->awdl_neigh[j].seen + AWDL_NEIGH_AGE)) {
+			awdl_neigh_set(dev, mac, false);
+			eth_zero_addr(mac);
+			continue;
+		}
+		ret = awdl_neigh_set(dev, mac, true);
+		if (ret && !wifi->awdl_neigh_failed) {
+			wifi->awdl_neigh_failed = true;
+			dev_warn(&wifi->control->pdev->dev,
+				 "AWDL: neighbour for %pM: %d\n", mac, ret);
+		}
+	}
+out:
+	mutex_unlock(&wifi->awdl_mutex);
+}
+
 static void awdl_worker(struct work_struct *work)
 {
 	struct centauri_t6050_wifi *wifi =
@@ -5623,12 +5758,16 @@ static void awdl_worker(struct work_struct *work)
 		syncing = awdl_sync_run(wifi);
 		mutex_unlock(&wifi->lock);
 	}
+	awdl_neigh_run(wifi);
 	/* queue_: a kick that came meanwhile (delay 0) stays as it is */
 	if (waiting)
 		queue_delayed_work(system_percpu_wq, &wifi->awdl_work, HZ / 4);
 	else if (syncing)
 		queue_delayed_work(system_percpu_wq, &wifi->awdl_work,
 				   AWDL_SYNC_PERIOD);
+	else if (READ_ONCE(wifi->awdl_dev) && READ_ONCE(wifi->awdl_started))
+		/* awdl_neigh: peers come and go */
+		queue_delayed_work(system_percpu_wq, &wifi->awdl_work, HZ);
 }
 
 /* debugfs awdl: the state of awdl0, its rings and the AW events. */

@@ -195,14 +195,18 @@ static inline const char *fw_tx_status_name(u8 status)
  *  44  the peer's HT capabilities element (28 bytes, 802.11 form)
  * TLV 0xff11 (14): its VHT capabilities element (the air TLV 0x11, an
  * 802.11 element container); 0xff0c (47): data path state, which macOS
- * fills with a constant (left out here).
+ * sends for a peer with HE ("heCapable", +0x3c of the request) as a
+ * constant: an uninitialized struct (0xaa fill) with one field set, value
+ * bytes 27-28 = 00 01 (wlanaci 0x180a18b24). Left out unless asked for.
  */
 #define AWDL_LINK_FIXED 72
 #define AWDL_LINK_SEQUENCE 6
 #define AWDL_LINK_CHANNELS 12
 #define AWDL_LINK_HT 44
-#define AWDL_LINK_MAX (AWDL_LINK_FIXED + 4 + 14)
+#define AWDL_LINK_DPS_SIZE 47
+#define AWDL_LINK_MAX (AWDL_LINK_FIXED + 4 + 14 + 4 + AWDL_LINK_DPS_SIZE)
 #define AWDL_TLV_IE_CONTAINER 0xff11
+#define AWDL_TLV_DATA_PATH_STATE 0xff0c
 
 /*
  * Air TLVs of an AWDL action frame (category 127, OUI 00:17:f2, type 8),
@@ -211,6 +215,9 @@ static inline const char *fw_tx_status_name(u8 status)
  * A-MPDU parameters, RX MCS, le16}; 0x11: an 802.11 element container (the
  * VHT capabilities element); 0x12: the channel sequence.
  */
+#define AWDL_AIR_SYNC 0x04
+#define AWDL_AIR_ELECTION 0x05
+#define AWDL_AIR_ELECTION_V2 0x18
 #define AWDL_AIR_EDR 0x07
 #define AWDL_AIR_IE_CONTAINER 0x11
 #define AWDL_AIR_SEQUENCE 0x12
@@ -286,6 +293,150 @@ static inline size_t awdl_link_payload(u8 *out, const u8 *mac, const u8 *seq,
 		size += 4 + AWDL_VHT_IE_SIZE;
 	}
 	return size;
+}
+
+/*
+ * Host election (macOS 27.3). The N1 does not elect a master by itself the
+ * way macOS runs it: IO80211AWDLPeerManager::runElection() picks a parent
+ * among the peers on the host, and programChipWithNewMaster() hands it to
+ * the firmware with two SetInterfaceConfiguration (0xc) commands on
+ * interface 1, each one or two TLVs {le16 tag, le16 length, value}:
+ *  1. setAWDL_AWDL_ADVERTISERS: TLV 0xfe00 (AdditionalElectionParameters,
+ *     43 bytes) with the parent's timing (below);
+ *  2. setAWDL_ELECTION_PARAMS: TLV 0xff05 (19 bytes, the air election TLV)
+ *     and 0xfe00 again.
+ * (Its op-mode ioctl in between is not implemented by AppleWLANPrime.)
+ *
+ * 0xfe00 starts from the firmware's default (GetSystemCaps) and gets
+ * (ACIAwdlAdapter::setAWDL_AWDL_ADVERTISERS, setAWDL_ELECTION_PARAMS):
+ *   8  1 (host election), 9  2,
+ *  10  the parent's MAC, 16  1,
+ *  17  le32 the firmware time (radiotap TSFT, low 32 bits) at which the
+ *      parent's action frame arrived (IO80211AWDLPeer::actionFrameReport:
+ *      apple80211_act_frm_hdr +0x30, from timestampFromRadioTapHeader),
+ *  21  le32 its TX delay: PHY TX time - target TX time of that frame,
+ *  25  le16 its sync TX counter, 27 le16 AW period, 29 le16 AW length
+ *      (common), 31 its presence mode, 32 le16 its AW sequence number,
+ *      all from its sync parameters TLV (parseAwdlSyncParamsTlv).
+ * 0xff05: flags, le16 id, distance to the master (the parent's + 1), a
+ * byte left as it was, the master's MAC, le32 master metric, le32 self
+ * metric (macOS's default 65: setElectionMetricsToDefault).
+ */
+#define AWDL_TLV_ELECTION 0xff05
+#define AWDL_TLV_ELECTION_EXTRA 0xfe00
+#define AWDL_ELECTION_SIZE 19
+#define AWDL_ELECTION_EXTRA_SIZE 43
+#define AWDL_CMD_SET_CONFIG 0xc
+
+/* Sync parameters (air TLV 4), offsets in its value (OWL, IO80211) */
+#define AWDL_SYNC_TX_COUNTER 1
+#define AWDL_SYNC_AW_PERIOD 5
+#define AWDL_SYNC_AW_LENGTH 13
+#define AWDL_SYNC_MASTER 21
+#define AWDL_SYNC_PRESENCE 27
+#define AWDL_SYNC_AW_SEQUENCE 29
+#define AWDL_SYNC_MIN 31
+/* Election parameters (air TLV 5): distance 3, master 5, metrics 11, 15 */
+#define AWDL_ELECT_MIN 19
+/*
+ * Election parameters v2 (air TLV 0x18): master 0, sync 6, le32 master
+ * counter 12, distance 16, master metric 20, self metric 24 (OWL; IO80211's
+ * setElectionParamsToPeer reads the same offsets + 3 for the TLV header).
+ */
+#define AWDL_ELECT2_MIN 28
+
+/* What the host election needs from a peer's last action frame */
+struct awdl_sync_info {
+	u8 master[ETH_ALEN];	/* its tree's master (root) */
+	u32 master_metric;
+	u8 distance;		/* its hops to the master */
+	u8 election;		/* 0: none, else the TLV's version (1, 2) */
+	u32 tsf;		/* firmware time of the frame */
+	u32 tx_delay;
+	u16 tx_counter, aw_period, aw_length, aw_sequence;
+	u8 presence;
+};
+
+/*
+ * Fill @info from an AWDL action frame's TLV (@type, @v, @len). Returns
+ * true for the sync parameters.
+ */
+static inline bool awdl_sync_tlv(struct awdl_sync_info *info, u8 type,
+				 const u8 *v, u16 len)
+{
+	switch (type) {
+	case AWDL_AIR_SYNC:
+		if (len < AWDL_SYNC_MIN)
+			return false;
+		info->tx_counter = get_unaligned_le16(v + AWDL_SYNC_TX_COUNTER);
+		info->aw_period = get_unaligned_le16(v + AWDL_SYNC_AW_PERIOD);
+		info->aw_length = get_unaligned_le16(v + AWDL_SYNC_AW_LENGTH);
+		info->presence = v[AWDL_SYNC_PRESENCE];
+		info->aw_sequence = get_unaligned_le16(v + AWDL_SYNC_AW_SEQUENCE);
+		if (!info->election)
+			ether_addr_copy(info->master, v + AWDL_SYNC_MASTER);
+		return true;
+	case AWDL_AIR_ELECTION_V2:
+		if (len < AWDL_ELECT2_MIN)
+			return false;
+		ether_addr_copy(info->master, v);
+		info->distance = get_unaligned_le32(v + 16);
+		info->master_metric = get_unaligned_le32(v + 20);
+		info->election = 2;
+		return false;
+	case AWDL_AIR_ELECTION:
+		/* v2 wins when a frame has both */
+		if (len < AWDL_ELECT_MIN || info->election == 2)
+			return false;
+		ether_addr_copy(info->master, v + 5);
+		info->distance = v[3];
+		info->master_metric = get_unaligned_le32(v + 11);
+		info->election = 1;
+		return false;
+	}
+	return false;
+}
+
+/*
+ * Append macOS's 0xff0c TLV to an AwdlOpenLink payload of @size bytes;
+ * returns the new size.
+ */
+static inline size_t awdl_link_add_dps(u8 *out, size_t size)
+{
+	put_unaligned_le16(AWDL_TLV_DATA_PATH_STATE, out + size);
+	put_unaligned_le16(AWDL_LINK_DPS_SIZE, out + size + 2);
+	memset(out + size + 4, 0xaa, AWDL_LINK_DPS_SIZE);
+	out[size + 4 + 27] = 0x00;
+	out[size + 4 + 28] = 0x01;
+	return size + 4 + AWDL_LINK_DPS_SIZE;
+}
+
+/* 0xfe00's value for following @parent (see above) */
+static inline void awdl_election_extra(u8 *out, const u8 *parent,
+				       const struct awdl_sync_info *p)
+{
+	out[8] = 1;
+	out[9] = 2;
+	ether_addr_copy(out + 10, parent);
+	out[16] = 1;
+	put_unaligned_le32(p->tsf, out + 17);
+	put_unaligned_le32(p->tx_delay & 0xffff, out + 21);
+	put_unaligned_le16(p->tx_counter, out + 25);
+	put_unaligned_le16(p->aw_period, out + 27);
+	put_unaligned_le16(p->aw_length, out + 29);
+	out[31] = p->presence;
+	put_unaligned_le16(p->aw_sequence, out + 32);
+}
+
+/* 0xff05's value: in @parent's tree, @self_metric our own */
+static inline void awdl_election(u8 *out, const struct awdl_sync_info *p,
+				 u32 self_metric)
+{
+	memset(out, 0, AWDL_ELECTION_SIZE);
+	out[3] = p->distance + 1;
+	ether_addr_copy(out + 5, p->master);
+	put_unaligned_le32(p->master_metric, out + 11);
+	put_unaligned_le32(self_metric, out + 15);
 }
 
 #endif

@@ -137,6 +137,49 @@ MODULE_PARM_DESC(awdl,
 #define AWDL_TX_MC 2
 #define AWDL_TX_UC 3
 /*
+ * awdl_sync (awdl only): 1 = join the peers' AWDL tree as macOS's host
+ * election does (see centauri_awdl.h): once AWDL runs, the parent is the
+ * tree's master when it is heard, else the peer closest to it; the
+ * firmware is told to follow it (0xfe00 + 0xff05) and told again when the
+ * parent or master changes, or when the AW events still do not name that
+ * master after AWDL_SYNC_RETRY. 0 = off (default): the firmware elects by
+ * itself, and with its default metric it stays its own master.
+ */
+static int awdl_sync;
+module_param(awdl_sync, int, 0644);
+MODULE_PARM_DESC(awdl_sync,
+		 "awdl only: 1 = follow the peers' AWDL tree (host election, as macOS); 0 = off (default)");
+static uint awdl_self_metric = 65;
+module_param(awdl_self_metric, uint, 0644);
+MODULE_PARM_DESC(awdl_self_metric,
+		 "awdl_sync: our own election metric (macOS's default: 65)");
+/*
+ * Variants of the peer link, for A/B on the attended boot (all 0 = as
+ * airdrop-10). awdl_link_dps: add macOS's 0xff0c data path state TLV to
+ * AwdlOpenLink (what macOS sends for an HE peer). awdl_link_swap: swap
+ * payload bytes 8 and 9 (duplicate and step count of the channel
+ * sequence; their order is inferred). awdl_ring_ac: the access category
+ * a peer's TX ring is bound to (0 BE, 1 BK, 2 VI, 3 VO; TID 0, 2, 4, 6);
+ * the multicast ring is VO.
+ */
+static bool awdl_link_dps;
+module_param(awdl_link_dps, bool, 0644);
+MODULE_PARM_DESC(awdl_link_dps,
+		 "awdl >= 3: add the 0xff0c data path state TLV to AwdlOpenLink, as macOS for an HE peer; 0 = off (default)");
+static bool awdl_link_swap;
+module_param(awdl_link_swap, bool, 0644);
+MODULE_PARM_DESC(awdl_link_swap,
+		 "awdl >= 3: swap the duplicate and step counts in AwdlOpenLink's channel sequence; 0 = off (default)");
+static int awdl_ring_ac;
+module_param(awdl_ring_ac, int, 0644);
+MODULE_PARM_DESC(awdl_ring_ac,
+		 "awdl >= 3: access category of a peer's TX ring: 0 = BE (default), 1 = BK, 2 = VI, 3 = VO");
+#define AWDL_SYNC_FIRST (HZ / 2)
+#define AWDL_SYNC_PERIOD (HZ / 2)
+#define AWDL_SYNC_FRESH HZ
+#define AWDL_SYNC_GAP (2 * HZ)
+#define AWDL_SYNC_RETRY (5 * HZ)
+/*
  * AWDL's TX completion ring: the data-tx pool's next ring after the
  * station's 76, bound to interface 1. Its interrupt is the station's TX
  * vector (macOS gives it its own MSI; Linux polls both from rx_napi).
@@ -187,6 +230,11 @@ struct awdl_peer {
 	u8 seq[AWDL_SEQUENCE_MAX];
 	u8 edr[AWDL_EDR_SIZE];
 	u8 vht[AWDL_VHT_IE_SIZE];
+	/* The last frame with sync parameters, and when it came */
+	struct awdl_sync_info sync;
+	unsigned long sync_seen;
+	/* Air TLV types seen (bit n: type n < 32) */
+	u32 tlv_types;
 };
 
 /*
@@ -432,6 +480,15 @@ struct centauri_t6050_wifi {
 	struct awdl_peer awdl_peers[AWDL_PEERS];
 	struct awdl_link awdl_link[AWDL_TR_COUNT];
 	u32 awdl_link_events;
+	/*
+	 * awdl_sync (wifi->lock): the parent and master last given to the
+	 * firmware, when, how often and with what result; a parent debugfs
+	 * forced ("sync MAC"), or zero.
+	 */
+	u8 awdl_parent[ETH_ALEN], awdl_root[ETH_ALEN], awdl_forced[ETH_ALEN];
+	unsigned long awdl_synced_at;
+	u32 awdl_sync_count;
+	int awdl_sync_ret;
 };
 
 /* awdl_flags */
@@ -1415,7 +1472,8 @@ static int awdl_tr_open(struct centauri_t6050_wifi *wifi, unsigned int i,
 	if (wifi->data_rings_open & BIT(AWDL_TR_BIT(i)))
 		return 0;
 	if (mac)
-		awdl_ring_client(client, 0, mac);
+		awdl_ring_client(client, clamp(READ_ONCE(awdl_ring_ac), 0, 3),
+				 mac);
 	else
 		awdl_ring_client(client, 3, (const u8[ETH_ALEN]){ 0xff, 0xff,
 								 0xff, 0xff,
@@ -1426,8 +1484,9 @@ static int awdl_tr_open(struct centauri_t6050_wifi *wifi, unsigned int i,
 	spin_unlock_bh(&wifi->data_tx_lock);
 	ret = data_ring_open_client(wifi, AWDL_TR_FIRST + i, client);
 	dev_info(&wifi->control->pdev->dev,
-		 "AWDL TX ring %u (%pM, completion ring %u): %d\n",
-		 AWDL_TR_FIRST + i, client + 4, AWDL_TX_CR, ret);
+		 "AWDL TX ring %u (%pM, TID %u AC %u, completion ring %u): %d\n",
+		 AWDL_TR_FIRST + i, client + 4, client[2], client[3],
+		 AWDL_TX_CR, ret);
 	return ret;
 }
 
@@ -1856,7 +1915,10 @@ static void awdl_peer_note(struct centauri_t6050_wifi *wifi, const u8 *payload,
 {
 	static const u8 apple[3] = { 0x00, 0x17, 0xf2 };
 	const u8 *frame = payload + 0x60, *tlv, *end = payload + size;
+	struct awdl_sync_info sync = {};
 	struct awdl_peer *peer = NULL;
+	bool has_sync = false;
+	u32 phy_tx, target_tx;
 	unsigned int i;
 
 	if (size < 0x60 + 24 + AWDL_AIR_HDR || frame[0] != 0xd0 ||
@@ -1881,6 +1943,16 @@ static void awdl_peer_note(struct centauri_t6050_wifi *wifi, const u8 *payload,
 	peer->seen = jiffies;
 	peer->frames++;
 	peer->rssi = max_t(s8, payload[0x16], payload[0x17]);
+	/*
+	 * For the host election: the frame's firmware time (radiotap TSFT
+	 * at +8 of the metadata, low 32 bits) and TX delay (PHY TX time -
+	 * target TX time in the AWDL header, as IO80211's sync contention).
+	 */
+	sync.tsf = get_unaligned_le32(payload + 8);
+	phy_tx = get_unaligned_le32(frame + 24 + 8);
+	target_tx = get_unaligned_le32(frame + 24 + 12);
+	if (phy_tx && target_tx && phy_tx > target_tx)
+		sync.tx_delay = phy_tx - target_tx;
 	for (tlv = frame + 24 + AWDL_AIR_HDR; tlv + 3 <= end;
 	     tlv += 3 + get_unaligned_le16(tlv + 1)) {
 		u16 len = get_unaligned_le16(tlv + 1);
@@ -1888,6 +1960,9 @@ static void awdl_peer_note(struct centauri_t6050_wifi *wifi, const u8 *payload,
 
 		if (v + len > end)
 			break;
+		if (tlv[0] < 32)
+			peer->tlv_types |= BIT(tlv[0]);
+		has_sync |= awdl_sync_tlv(&sync, tlv[0], v, len);
 		if (tlv[0] == AWDL_AIR_SEQUENCE && len >= 6) {
 			peer->seq_len = min_t(u16, len, AWDL_SEQUENCE_MAX);
 			memcpy(peer->seq, v, peer->seq_len);
@@ -1905,6 +1980,10 @@ static void awdl_peer_note(struct centauri_t6050_wifi *wifi, const u8 *payload,
 					peer->has_vht = true;
 				}
 		}
+	}
+	if (has_sync) {
+		peer->sync = sync;
+		peer->sync_seen = jiffies;
 	}
 }
 
@@ -2063,7 +2142,8 @@ static void drain(struct centauri_t6050_wifi *wifi)
 				    packet[ACI_HDR_IFIDX] != ACI_IF_STATION)
 					aci_frame_record(wifi, packet, size);
 				if (packet[ACI_HDR_IFIDX] == AWDL_HW_INDEX &&
-				    READ_ONCE(awdl) >= AWDL_TX_UC)
+				    (READ_ONCE(awdl) >= AWDL_TX_UC ||
+				     (READ_ONCE(awdl) && READ_ONCE(awdl_sync))))
 					awdl_peer_note(wifi, packet + 24,
 						       size - 24);
 				if (packet[ACI_HDR_IFIDX] == ACI_IF_STATION ||
@@ -4931,6 +5011,10 @@ static void awdl_destroy(struct centauri_t6050_wifi *wifi, bool stop)
 	if (stop)
 		WRITE_ONCE(wifi->awdl_started, false);
 	memset(wifi->awdl_peers, 0, sizeof(wifi->awdl_peers));
+	wifi->awdl_sync_count = 0;
+	eth_zero_addr(wifi->awdl_parent);
+	eth_zero_addr(wifi->awdl_root);
+	eth_zero_addr(wifi->awdl_forced);
 	mutex_unlock(&wifi->lock);
 	/* RX: the frames in flight to it were taken under data_rx_lock */
 	synchronize_net();
@@ -5035,14 +5119,20 @@ static int awdl_link_command(struct centauri_t6050_wifi *wifi, const u8 *mac,
 		if (wifi->awdl_peers[i].frames &&
 		    ether_addr_equal(wifi->awdl_peers[i].mac, mac))
 			peer = &wifi->awdl_peers[i];
-	if (close)
+	if (close) {
 		ether_addr_copy(payload, mac);
-	else
+	} else {
 		size = awdl_link_payload(payload, mac,
 					 peer && peer->seq_len ? peer->seq : NULL,
 					 peer ? peer->seq_len : 0,
 					 peer && peer->has_edr ? peer->edr : NULL,
 					 peer && peer->has_vht ? peer->vht : NULL);
+		if (READ_ONCE(awdl_link_swap))
+			swap(payload[AWDL_LINK_SEQUENCE + 2],
+			     payload[AWDL_LINK_SEQUENCE + 3]);
+		if (READ_ONCE(awdl_link_dps))
+			size = awdl_link_add_dps(payload, size);
+	}
 	wifi->command_ifidx = AWDL_HW_INDEX;
 	ret = command(wifi, close ? AWDL_CMD_CLOSE_LINK : AWDL_CMD_OPEN_LINK,
 		      payload, size);
@@ -5154,18 +5244,186 @@ static bool awdl_links_run(struct centauri_t6050_wifi *wifi)
 	return waiting;
 }
 
+/*
+ * awdl_sync: the peer to follow, among those whose sync parameters came in
+ * the last AWDL_SYNC_FRESH. The master is the one with the highest metric
+ * the peers name (ties: the higher address), never ourselves; the parent is
+ * that master when it is heard, else the peer closest to it, then the
+ * loudest. A parent debugfs forced wins while it is heard. Caller holds
+ * wifi->lock.
+ */
+static const struct awdl_peer *awdl_sync_parent(struct centauri_t6050_wifi *wifi,
+						 const u8 *own)
+{
+	const struct awdl_peer *best = NULL;
+	u8 root[ETH_ALEN] = {};
+	bool have = false;
+	u32 metric = 0;
+	unsigned int i;
+
+	for (i = 0; i < AWDL_PEERS; i++) {
+		const struct awdl_peer *p = &wifi->awdl_peers[i];
+
+		if (!p->frames || !p->sync_seen ||
+		    time_after(jiffies, p->sync_seen + AWDL_SYNC_FRESH))
+			continue;
+		if (!is_zero_ether_addr(wifi->awdl_forced)) {
+			if (ether_addr_equal(p->mac, wifi->awdl_forced))
+				return p;
+			continue;
+		}
+		if (ether_addr_equal(p->sync.master, own) ||
+		    !is_valid_ether_addr(p->sync.master))
+			continue;
+		if (!have || p->sync.master_metric > metric ||
+		    (p->sync.master_metric == metric &&
+		     memcmp(p->sync.master, root, ETH_ALEN) > 0)) {
+			ether_addr_copy(root, p->sync.master);
+			metric = p->sync.master_metric;
+			have = true;
+		}
+	}
+	if (!have)
+		return NULL;
+	for (i = 0; i < AWDL_PEERS; i++) {
+		const struct awdl_peer *p = &wifi->awdl_peers[i];
+
+		if (!p->frames || !p->sync_seen ||
+		    time_after(jiffies, p->sync_seen + AWDL_SYNC_FRESH) ||
+		    !ether_addr_equal(p->sync.master, root))
+			continue;
+		if (ether_addr_equal(p->mac, root))
+			return p;
+		if (!best || p->sync.distance < best->sync.distance ||
+		    (p->sync.distance == best->sync.distance &&
+		     p->rssi > best->rssi))
+			best = p;
+	}
+	return best;
+}
+
+/*
+ * The firmware's default value of AWDL TLV @tag (its GetSystemCaps reply,
+ * kept at bring-up) into @out, @size bytes; false when it has none.
+ */
+static bool awdl_default_tlv(struct centauri_t6050_wifi *wifi, u16 tag,
+			     u8 *out, size_t size)
+{
+	const u8 *caps = wifi->system_caps;
+	size_t total = wifi->system_caps_blob.size, pos = 0;
+
+	while (pos + 4 <= total) {
+		u16 t = get_unaligned_le16(caps + pos);
+		u16 length = get_unaligned_le16(caps + pos + 2);
+
+		if (length > total - pos - 4)
+			break;
+		if (t == tag && length >= size) {
+			memcpy(out, caps + pos + 4, size);
+			return true;
+		}
+		pos += 4 + length;
+	}
+	return false;
+}
+
+/*
+ * awdl_sync: give the firmware the parent to follow, as macOS's
+ * programChipWithNewMaster() does (centauri_awdl.h). Returns true while
+ * awdl_sync runs, so that the worker comes back. Caller holds wifi->lock.
+ */
+static bool awdl_sync_run(struct centauri_t6050_wifi *wifi)
+{
+	static const u8 extra_default[AWDL_ELECTION_EXTRA_SIZE] = {
+		0x03, 0xc9, 0xba, 0xce, 0x01, 0x03, 0x04, 0x00, 0x00, 0x02,
+		[42] = 0x06 };
+	u8 payload[2 * 4 + AWDL_ELECTION_SIZE + AWDL_ELECTION_EXTRA_SIZE];
+	u8 *election = payload + 4, *extra = payload + 8 + AWDL_ELECTION_SIZE;
+	struct device *dev = &wifi->control->pdev->dev;
+	const struct awdl_peer *parent;
+	struct awdl_sync_info info;
+	bool same, joined;
+	int ret, ret2;
+
+	lockdep_assert_held(&wifi->lock);
+	if (!READ_ONCE(awdl_sync) || !wifi->awdl_started || !wifi->awdl_dev ||
+	    READ_ONCE(wifi->stopping) || wifi->command_failed ||
+	    !wifi->configured)
+		return false;
+	parent = awdl_sync_parent(wifi, wifi->awdl_dev->dev_addr);
+	if (!parent)
+		return true;
+	info = parent->sync;
+	same = wifi->awdl_sync_count &&
+	       ether_addr_equal(wifi->awdl_parent, parent->mac) &&
+	       ether_addr_equal(wifi->awdl_root, info.master);
+	/* The AW events name the master we follow: the firmware joined */
+	joined = wifi->awdl_aw_count &&
+		 ether_addr_equal(wifi->awdl_aw + AWDL_AW_MASTER, info.master);
+	if (same && (joined ||
+		     time_before(jiffies, wifi->awdl_synced_at + AWDL_SYNC_RETRY)))
+		return true;
+	if (wifi->awdl_sync_count &&
+	    time_before(jiffies, wifi->awdl_synced_at + AWDL_SYNC_GAP))
+		return true;
+
+	if (!awdl_default_tlv(wifi, AWDL_TLV_ELECTION_EXTRA, extra,
+			      AWDL_ELECTION_EXTRA_SIZE))
+		memcpy(extra, extra_default, AWDL_ELECTION_EXTRA_SIZE);
+	awdl_election_extra(extra, parent->mac, &info);
+	awdl_election(election, &info, READ_ONCE(awdl_self_metric));
+	put_unaligned_le16(AWDL_TLV_ELECTION, payload);
+	put_unaligned_le16(AWDL_ELECTION_SIZE, payload + 2);
+	put_unaligned_le16(AWDL_TLV_ELECTION_EXTRA, extra - 4);
+	put_unaligned_le16(AWDL_ELECTION_EXTRA_SIZE, extra - 2);
+
+	wifi->command_ifidx = AWDL_HW_INDEX;
+	/* setAWDL_AWDL_ADVERTISERS: 0xfe00 alone */
+	ret = command(wifi, AWDL_CMD_SET_CONFIG, extra - 4,
+		      4 + AWDL_ELECTION_EXTRA_SIZE);
+	/* setAWDL_ELECTION_PARAMS: 0xff05 and 0xfe00 */
+	ret2 = ret ? ret : command(wifi, AWDL_CMD_SET_CONFIG, payload,
+				   sizeof(payload));
+	wifi->command_ifidx = ACI_IF_STATION;
+
+	wifi->awdl_sync_count++;
+	wifi->awdl_synced_at = jiffies;
+	wifi->awdl_sync_ret = ret ? ret : ret2;
+	ether_addr_copy(wifi->awdl_parent, parent->mac);
+	ether_addr_copy(wifi->awdl_root, info.master);
+	dev_info(dev,
+		 "AWDL sync %u: parent %pM (master %pM, distance %u, metric %u, election v%u, rssi %d, frame %u ms old%s): %d, %d (firmware status %u)\n",
+		 wifi->awdl_sync_count, parent->mac, info.master, info.distance,
+		 info.master_metric, info.election, parent->rssi,
+		 jiffies_to_msecs(jiffies - parent->sync_seen),
+		 is_zero_ether_addr(wifi->awdl_forced) ? "" : ", forced", ret,
+		 ret2, ret || ret2 ? wifi->reply_status : 0);
+	if (wifi->awdl_sync_count <= 4)
+		print_hex_dump(KERN_INFO, "AWDL sync: ", DUMP_PREFIX_OFFSET, 32,
+			       1, payload, sizeof(payload), false);
+	return true;
+}
+
 static void awdl_worker(struct work_struct *work)
 {
 	struct centauri_t6050_wifi *wifi =
 		container_of(to_delayed_work(work), struct centauri_t6050_wifi,
 			     awdl_work);
+	bool waiting, syncing;
 
 	if (test_and_clear_bit(AWDL_F_DESTROY, &wifi->awdl_flags)) {
 		awdl_destroy(wifi, true);
 		return;
 	}
-	if (awdl_links_run(wifi))
+	waiting = awdl_links_run(wifi);
+	mutex_lock(&wifi->lock);
+	syncing = awdl_sync_run(wifi);
+	mutex_unlock(&wifi->lock);
+	if (waiting)
 		mod_delayed_work(system_percpu_wq, &wifi->awdl_work, HZ / 4);
+	else if (syncing)
+		mod_delayed_work(system_percpu_wq, &wifi->awdl_work,
+				 AWDL_SYNC_PERIOD);
 }
 
 /* debugfs awdl: the state of awdl0, its rings and the AW events. */
@@ -5252,7 +5510,26 @@ static int awdl_show(struct seq_file *s, void *unused)
 			   jiffies_to_msecs(jiffies - peer->seen), peer->rssi,
 			   peer->seq_len, peer->seq, peer->has_edr,
 			   peer->has_vht);
+		if (peer->sync_seen)
+			seq_printf(s, "  sync %u ms ago: master %pM distance %u metric %u (election v%u), aw %u period %u length %u, tx counter %u delay %u, presence %u, tsf %#010x; TLVs %#010x\n",
+				   jiffies_to_msecs(jiffies - peer->sync_seen),
+				   peer->sync.master, peer->sync.distance,
+				   peer->sync.master_metric,
+				   peer->sync.election,
+				   peer->sync.aw_sequence,
+				   peer->sync.aw_period, peer->sync.aw_length,
+				   peer->sync.tx_counter, peer->sync.tx_delay,
+				   peer->sync.presence, peer->sync.tsf,
+				   peer->tlv_types);
 	}
+	seq_printf(s, "sync: awdl_sync=%d self metric %u, programmed %u times (last %d, %u ms ago), parent %pM master %pM\n",
+		   READ_ONCE(awdl_sync), READ_ONCE(awdl_self_metric),
+		   wifi->awdl_sync_count, wifi->awdl_sync_ret,
+		   wifi->awdl_sync_count ?
+			   jiffies_to_msecs(jiffies - wifi->awdl_synced_at) : 0,
+		   wifi->awdl_parent, wifi->awdl_root);
+	if (!is_zero_ether_addr(wifi->awdl_forced))
+		seq_printf(s, "sync: parent forced to %pM\n", wifi->awdl_forced);
 	if (wifi->awdl_aw_count)
 		seq_printf(s, "aw: %u events; last: kind %u sequence %u channel %u master %pM sync %pM\n",
 			   wifi->awdl_aw_count, wifi->awdl_aw[AWDL_AW_KIND],
@@ -5273,7 +5550,9 @@ static int awdl_open_file(struct inode *inode, struct file *file)
 /*
  * debugfs awdl, write: "destroy" stops AWDL and removes awdl0; "link MAC"
  * opens a firmware link (and then a TX ring) to a peer before any frame
- * asks for it; "unlink MAC" closes one (its ring stays bound to the peer).
+ * asks for it; "unlink MAC" closes one (its ring stays bound to the peer);
+ * "sync MAC" makes awdl_sync follow that peer while it is heard, "sync
+ * auto" goes back to the election.
  */
 static ssize_t awdl_write(struct file *file, const char __user *ubuf,
 			  size_t count, loff_t *ppos)
@@ -5289,6 +5568,19 @@ static ssize_t awdl_write(struct file *file, const char __user *ubuf,
 	line[count] = 0;
 	if (!strcmp(strim(line), "destroy")) {
 		awdl_destroy(wifi, true);
+	} else if (str_has_prefix(line, "sync ")) {
+		u8 mac[ETH_ALEN] = {};
+		const char *arg = strim(line + 5);
+
+		if (strcmp(arg, "auto") &&
+		    (!mac_pton(arg, mac) || !is_valid_ether_addr(mac)))
+			return -EINVAL;
+		mutex_lock(&wifi->lock);
+		ether_addr_copy(wifi->awdl_forced, mac);
+		/* Program the new choice at the next run */
+		wifi->awdl_sync_count = 0;
+		mutex_unlock(&wifi->lock);
+		mod_delayed_work(system_percpu_wq, &wifi->awdl_work, 0);
 	} else if (str_has_prefix(line, "link ") ||
 		   str_has_prefix(line, "unlink ")) {
 		bool close = line[0] == 'u';
@@ -5731,6 +6023,13 @@ static ssize_t aci_write(struct file *file, const char __user *ubuf,
 				WRITE_ONCE(wifi->awdl_started, true);
 				if (dev)
 					netif_carrier_on(dev);
+				/* awdl_sync: a fresh start follows no one yet */
+				wifi->awdl_sync_count = 0;
+				eth_zero_addr(wifi->awdl_parent);
+				eth_zero_addr(wifi->awdl_root);
+				mod_delayed_work(system_percpu_wq,
+						 &wifi->awdl_work,
+						 AWDL_SYNC_FIRST);
 			} else if (id == 3) {
 				WRITE_ONCE(wifi->awdl_started, false);
 				awdl_remove = true;

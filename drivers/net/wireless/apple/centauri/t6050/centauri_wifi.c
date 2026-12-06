@@ -1939,6 +1939,12 @@ static bool awdl_ring_idle(struct centauri_t6050_wifi *wifi, unsigned int i,
 	if (!skb_queue_empty(&link->pending) ||
 	    (!now && time_before(jiffies, tr->used + AWDL_RING_IDLE)))
 		return false;
+	/*
+	 * A completion that never came must not pin the ring for good: after
+	 * twice the idle time the close flushes what the firmware still holds.
+	 */
+	if (time_after(jiffies, tr->used + 2 * AWDL_RING_IDLE))
+		return true;
 	for (unsigned int b = 0; b < AWDL_TR_BUFFERS; b++)
 		if (tr->busy[b])
 			return false;
@@ -4879,7 +4885,7 @@ static int net_stop(struct net_device *netdev)
 	/* A poll cut short by the disable can leave frames: repost them. */
 	data_kick(wifi);
 	/* awdl: AWDL goes down with the station (it shares its rings). */
-	if (READ_ONCE(wifi->awdl_dev)) {
+	if (READ_ONCE(wifi->awdl_dev) || READ_ONCE(wifi->awdl_started)) {
 		set_bit(AWDL_F_DESTROY, &wifi->awdl_flags);
 		mod_delayed_work(system_percpu_wq, &wifi->awdl_work, 0);
 	}
@@ -5472,12 +5478,28 @@ static const struct awdl_peer *awdl_sync_parent(struct centauri_t6050_wifi *wifi
 	for (i = 0; wifi->awdl_sync_count && i < AWDL_PEERS; i++) {
 		const struct awdl_peer *p = &wifi->awdl_peers[i];
 
-		if (p->frames && p->sync_seen &&
-		    ether_addr_equal(p->mac, wifi->awdl_parent) &&
-		    ether_addr_equal(p->sync.master, wifi->awdl_root) &&
-		    !ether_addr_equal(p->sync.master, own) &&
-		    time_before(jiffies, p->sync_seen + AWDL_SYNC_KEEP))
+		if (!p->frames || !p->sync_seen ||
+		    !ether_addr_equal(p->mac, wifi->awdl_parent) ||
+		    !ether_addr_equal(p->sync.master, wifi->awdl_root) ||
+		    ether_addr_equal(p->sync.master, own) ||
+		    time_after(jiffies, p->sync_seen + AWDL_SYNC_KEEP))
+			continue;
+		if (time_before(jiffies, p->sync_seen + AWDL_SYNC_FRESH))
 			return p;
+		/*
+		 * Not heard for a moment: kept only while no other peer of the
+		 * tree is (a parent that rotated its address is a new peer)
+		 */
+		for (unsigned int j = 0; j < AWDL_PEERS; j++) {
+			const struct awdl_peer *q = &wifi->awdl_peers[j];
+
+			if (j != i && q->frames && q->sync_seen &&
+			    time_before(jiffies, q->sync_seen + AWDL_SYNC_FRESH) &&
+			    ether_addr_equal(q->sync.master, wifi->awdl_root))
+				break;
+			if (j == AWDL_PEERS - 1)
+				return p;
+		}
 	}
 	for (i = 0; i < AWDL_PEERS; i++) {
 		const struct awdl_peer *p = &wifi->awdl_peers[i];
@@ -5641,6 +5663,8 @@ static int awdl_neigh_set(struct net_device *dev, const u8 *mac, bool add)
 	struct neighbour *n;
 	int ret = 0;
 
+	if (!ipv6_mod_enabled())
+		return -EOPNOTSUPP;
 	addr.s6_addr[8] = mac[0] ^ 0x02;
 	addr.s6_addr[9] = mac[1];
 	addr.s6_addr[10] = mac[2];
@@ -6029,6 +6053,7 @@ static int awdl_fw_start(struct centauri_t6050_wifi *wifi, const u8 *mac)
 	u8 *caps, *payload;
 	const char *step;
 	u16 channel = 0, length;
+	bool configured = false;
 	int at, ret;
 
 	lockdep_assert_held(&wifi->lock);
@@ -6057,6 +6082,7 @@ static int awdl_fw_start(struct centauri_t6050_wifi *wifi, const u8 *mac)
 	ret = command(wifi, 1, mac, ETH_ALEN);
 	if (ret)
 		goto out_if;
+	configured = true;
 	step = "defaults";
 	ret = command_reply(wifi, 8, NULL, 0, caps, &caps_size, NULL);
 	if (ret)
@@ -6105,6 +6131,12 @@ static int awdl_fw_start(struct centauri_t6050_wifi *wifi, const u8 *mac)
 	eth_zero_addr(wifi->awdl_root);
 	eth_zero_addr(wifi->awdl_forced);
 out_if:
+	if (ret && configured && !wifi->command_failed) {
+		/* Leave interface 1 as it was: a later START configures it again */
+		const u8 stop[5] = {};
+
+		command(wifi, 3, stop, sizeof(stop));
+	}
 	wifi->command_ifidx = ACI_IF_STATION;
 out:
 	dev_info(dev, "AWDL: start as %pM (%zu bytes, self metric %u, infra %pM channel %u): %s %d (firmware status %u)\n",
@@ -6135,7 +6167,7 @@ static int awdl_start(struct centauri_t6050_wifi *wifi, const u8 *mac)
 	if (same)
 		return 0;
 	/* AWDL shares wlan0's rings and goes down with it */
-	if (!(READ_ONCE(wifi->netdev->flags) & IFF_UP))
+	if (!netif_running(wifi->netdev))
 		return -ENETDOWN;
 	if (running || READ_ONCE(wifi->awdl_started) || READ_ONCE(wifi->awdl_dev))
 		awdl_destroy(wifi, true, AWDL_REASON_RECONFIGURE);
@@ -6149,7 +6181,7 @@ static int awdl_start(struct centauri_t6050_wifi *wifi, const u8 *mac)
 	if (ret)
 		return ret;
 	ret = awdl_create(wifi, addr);
-	if (!ret && !(READ_ONCE(wifi->netdev->flags) & IFF_UP))
+	if (!ret && !netif_running(wifi->netdev))
 		/* wlan0 went down meanwhile, before awdl0 was there to remove */
 		ret = -ENETDOWN;
 	if (ret) {
@@ -6329,7 +6361,8 @@ static int awdl_nl_doit(struct sk_buff *skb, struct genl_info *info)
 
 	mutex_lock(&awdl_ctl_lock);
 	wifi = awdl_ctl_wifi;
-	if (READ_ONCE(awdl) <= 0)
+	/* awdl=0 refuses a start; a stop and the queries still work */
+	if (READ_ONCE(awdl) <= 0 && cmd == AWDL_NL_CMD_START)
 		ret = -EOPNOTSUPP;
 	else if (!wifi)
 		ret = -ENODEV;
@@ -6399,7 +6432,6 @@ static struct genl_family awdl_genl_family __ro_after_init = {
 	.module = THIS_MODULE,
 	.small_ops = awdl_nl_ops,
 	.n_small_ops = ARRAY_SIZE(awdl_nl_ops),
-	.resv_start_op = AWDL_NL_CMD_EVENT + 1,
 	.mcgrps = awdl_nl_groups,
 	.n_mcgrps = ARRAY_SIZE(awdl_nl_groups),
 	.parallel_ops = true,

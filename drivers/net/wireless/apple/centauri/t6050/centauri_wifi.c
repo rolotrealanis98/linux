@@ -490,6 +490,8 @@ struct centauri_t6050_wifi {
 	/* Frames completed per firmware TX status; failures logged */
 	u32 awdl_tx_status[256];
 	u32 awdl_tx_failed_logged;
+	/* awdl0's queue waits for a full ring's completions (data_tx_lock) */
+	bool awdl_tx_stopped;
 	/*
 	 * awdl: awdl0. Created and removed under awdl_mutex, which comes
 	 * before RTNL and wifi->lock; published under data_rx_lock, which
@@ -1433,11 +1435,18 @@ static void awdl_tx_reap(struct centauri_t6050_wifi *wifi)
 		completed = true;
 	}
 	if (completed) {
+		struct net_device *dev = READ_ONCE(wifi->awdl_dev);
+
 		dma_wmb();
 		index_write(wifi, 2, AWDL_TX_CR_VECTOR, tail);
 		dma_wmb();
 		/* As data_tx_run(): the TX doorbell tells the firmware */
 		writel(1, wifi->a.bar + 0x1030);
+		/* A full ring stopped awdl0's queue: room again */
+		if (wifi->awdl_tx_stopped && dev) {
+			wifi->awdl_tx_stopped = false;
+			netif_wake_queue(dev);
+		}
 	}
 }
 
@@ -1446,6 +1455,18 @@ static void awdl_tx_reap(struct centauri_t6050_wifi *wifi)
  * 802.3 + LLC/SNAP + AWDL header macOS builds). Returns false when the ring
  * is not open or full. Caller holds data_tx_lock; the doorbell is rung.
  */
+/* awdl: whether ring @i has no slot or buffer for one more frame. data_tx_lock. */
+static bool awdl_tr_full(struct centauri_t6050_wifi *wifi, unsigned int i)
+{
+	unsigned int id = AWDL_TR_FIRST + i;
+	u16 post = index_read(wifi, 3, id);
+
+	if (post >= AWDL_TR_SLOTS || !data_ready(wifi, AWDL_TR_BIT(i)))
+		return false;
+	return wifi->awdl_tr[i].busy[post % AWDL_TR_BUFFERS] ||
+	       (post + 1) % AWDL_TR_SLOTS == index_read(wifi, 1, id);
+}
+
 static bool awdl_tr_post(struct centauri_t6050_wifi *wifi, unsigned int i,
 			 struct sk_buff *skb)
 {
@@ -5041,32 +5062,39 @@ static const struct net_device_ops net_ops = {
  */
 #define AWDL_MTU 1484 /* as macOS's awdl0 and brcmfmac's */
 
+/* What awdl_unicast() did with a frame */
+enum { AWDL_TX_DONE, AWDL_TX_KEPT, AWDL_TX_FULL };
+
 /*
- * awdl >= 3: send a unicast frame on its peer's ring, or keep it for the link
- * the first frame to a peer asks for. Returns true when the frame was kept;
- * *sent says whether it went out. Caller holds data_tx_lock.
+ * awdl: send a unicast frame on its peer's ring, or keep it for the link
+ * the first frame to a peer asks for. AWDL_TX_DONE: posted (*sent) or to be
+ * dropped; AWDL_TX_KEPT: it waits for the link (awdl_work posts or drops
+ * it); AWDL_TX_FULL: the peer's ring is full (the caller stops the queue).
+ * Caller holds data_tx_lock.
  */
-static bool awdl_unicast(struct centauri_t6050_wifi *wifi, struct sk_buff *skb,
-			 bool *sent)
+static int awdl_unicast(struct centauri_t6050_wifi *wifi, struct sk_buff *skb,
+			bool *sent)
 {
 	const u8 *mac = skb->data;
 	struct awdl_link *link;
 	int i = awdl_link_slot(wifi, mac, true);
 
 	if (i < 0)
-		return false;
+		return AWDL_TX_DONE;
 	link = &wifi->awdl_link[i];
 	switch (link->state) {
 	case AWDL_LINK_READY:
+		if (awdl_tr_full(wifi, i))
+			return AWDL_TX_FULL;
 		*sent = awdl_tr_post(wifi, i, skb);
 		if (!*sent)
 			wifi->awdl_tr[i].dropped++;
-		return false;
+		return AWDL_TX_DONE;
 	case AWDL_LINK_CLOSE:
-		return false;
+		return AWDL_TX_DONE;
 	case AWDL_LINK_FAILED:
 		if (time_before(jiffies, link->at + AWDL_LINK_RETRY))
-			return false;
+			return AWDL_TX_DONE;
 		fallthrough;
 	case AWDL_LINK_NONE:
 		awdl_link_set(wifi, i, AWDL_LINK_NEED, mac);
@@ -5074,9 +5102,9 @@ static bool awdl_unicast(struct centauri_t6050_wifi *wifi, struct sk_buff *skb,
 		fallthrough;
 	default:
 		if (skb_queue_len(&link->pending) >= AWDL_LINK_PENDING)
-			return false;
+			return AWDL_TX_DONE;
 		__skb_queue_tail(&link->pending, skb);
-		return true;
+		return AWDL_TX_KEPT;
 	}
 }
 
@@ -5085,7 +5113,7 @@ static netdev_tx_t awdl_xmit(struct sk_buff *skb, struct net_device *dev)
 	struct centauri_t6050_wifi *wifi =
 		*(struct centauri_t6050_wifi **)netdev_priv(dev);
 	unsigned int length = skb->len;
-	int level = READ_ONCE(awdl);
+	int level = READ_ONCE(awdl), what = AWDL_TX_DONE;
 	bool sent = false;
 
 	if (READ_ONCE(wifi->stopping) || !READ_ONCE(wifi->awdl_started) ||
@@ -5094,20 +5122,33 @@ static netdev_tx_t awdl_xmit(struct sk_buff *skb, struct net_device *dev)
 	if (!data_tx_lock_xmit(wifi))
 		return NETDEV_TX_BUSY;
 	if (is_multicast_ether_addr(skb->data)) {
-		if (level >= AWDL_TX_MC)
+		if (level >= AWDL_TX_MC && awdl_tr_full(wifi, AWDL_TR_MC))
+			what = AWDL_TX_FULL;
+		else if (level >= AWDL_TX_MC)
 			sent = awdl_tr_post(wifi, AWDL_TR_MC, skb);
-		if (!sent)
+		if (what == AWDL_TX_DONE && !sent)
 			wifi->awdl_tr[AWDL_TR_MC].dropped++;
-	} else if (level >= AWDL_TX_UC && awdl_unicast(wifi, skb, &sent)) {
-		/* Waits for its link; awdl_work posts or drops it */
+	} else if (level >= AWDL_TX_UC) {
+		what = awdl_unicast(wifi, skb, &sent);
+	}
+	if (what == AWDL_TX_FULL) {
+		/*
+		 * awdl_tx_reap() wakes the queue once a buffer is free: both
+		 * run under data_tx_lock, so the wake cannot come first. The
+		 * stack sends the frame again then.
+		 */
+		netif_stop_queue(dev);
+		wifi->awdl_tx_stopped = true;
 		spin_unlock(&wifi->data_tx_lock);
-		return NETDEV_TX_OK;
+		return NETDEV_TX_BUSY;
 	}
 	if (sent) {
 		dev->stats.tx_packets++;
 		dev->stats.tx_bytes += length;
 	}
 	spin_unlock(&wifi->data_tx_lock);
+	if (what == AWDL_TX_KEPT)
+		return NETDEV_TX_OK;
 	if (sent) {
 		dev_consume_skb_any(skb);
 		return NETDEV_TX_OK;
@@ -5484,22 +5525,7 @@ static const struct awdl_peer *awdl_sync_parent(struct centauri_t6050_wifi *wifi
 		    ether_addr_equal(p->sync.master, own) ||
 		    time_after(jiffies, p->sync_seen + AWDL_SYNC_KEEP))
 			continue;
-		if (time_before(jiffies, p->sync_seen + AWDL_SYNC_FRESH))
-			return p;
-		/*
-		 * Not heard for a moment: kept only while no other peer of the
-		 * tree is (a parent that rotated its address is a new peer)
-		 */
-		for (unsigned int j = 0; j < AWDL_PEERS; j++) {
-			const struct awdl_peer *q = &wifi->awdl_peers[j];
-
-			if (j != i && q->frames && q->sync_seen &&
-			    time_before(jiffies, q->sync_seen + AWDL_SYNC_FRESH) &&
-			    ether_addr_equal(q->sync.master, wifi->awdl_root))
-				break;
-			if (j == AWDL_PEERS - 1)
-				return p;
-		}
+		return p;
 	}
 	for (i = 0; i < AWDL_PEERS; i++) {
 		const struct awdl_peer *p = &wifi->awdl_peers[i];
@@ -5601,9 +5627,13 @@ static bool awdl_sync_run(struct centauri_t6050_wifi *wifi)
 	same = wifi->awdl_sync_count &&
 	       ether_addr_equal(wifi->awdl_parent, parent_mac) &&
 	       ether_addr_equal(wifi->awdl_root, info.master);
-	/* The AW events name the master we follow: the firmware joined */
+	/*
+	 * The AW events name the parent we follow (or, following the master
+	 * itself, the master) and the tree's master: the firmware joined
+	 */
 	joined = wifi->awdl_aw_count &&
-		 ether_addr_equal(wifi->awdl_aw + AWDL_AW_MASTER, info.master);
+		 ether_addr_equal(wifi->awdl_aw + AWDL_AW_SYNC, info.master) &&
+		 ether_addr_equal(wifi->awdl_aw + AWDL_AW_MASTER, parent_mac);
 	if (same && (joined ||
 		     time_before(jiffies, wifi->awdl_synced_at + AWDL_SYNC_RETRY)))
 		return true;
@@ -5783,6 +5813,18 @@ static void awdl_worker(struct work_struct *work)
 		mutex_unlock(&wifi->lock);
 	}
 	awdl_neigh_run(wifi);
+	/*
+	 * A queue stopped on a full ring whose completions never came (or
+	 * whose ring closed): awdl_xmit() stops it again if still full.
+	 */
+	mutex_lock(&wifi->awdl_mutex);	/* awdl0 stays */
+	spin_lock_bh(&wifi->data_tx_lock);
+	if (wifi->awdl_tx_stopped && wifi->awdl_dev) {
+		wifi->awdl_tx_stopped = false;
+		netif_wake_queue(wifi->awdl_dev);
+	}
+	spin_unlock_bh(&wifi->data_tx_lock);
+	mutex_unlock(&wifi->awdl_mutex);
 	/* queue_: a kick that came meanwhile (delay 0) stays as it is */
 	if (waiting)
 		queue_delayed_work(system_percpu_wq, &wifi->awdl_work, HZ / 4);
@@ -6257,8 +6299,10 @@ static int awdl_nl_state(struct sk_buff *msg, struct centauri_t6050_wifi *wifi)
 		ether_addr_copy(master, wifi->awdl_root);
 		ether_addr_copy(parent, wifi->awdl_parent);
 		synced = wifi->awdl_aw_count &&
+			 ether_addr_equal(wifi->awdl_aw + AWDL_AW_SYNC,
+					  wifi->awdl_root) &&
 			 ether_addr_equal(wifi->awdl_aw + AWDL_AW_MASTER,
-					  wifi->awdl_root);
+					  wifi->awdl_parent);
 	}
 	if (running && wifi->awdl_aw_count)
 		channel = wifi->awdl_aw[AWDL_AW_CHANNEL];

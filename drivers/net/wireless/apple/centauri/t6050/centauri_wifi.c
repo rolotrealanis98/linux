@@ -116,6 +116,70 @@ MODULE_PARM_DESC(awdl_rx_ring,
 #define AWDL_RX_BIT 6
 
 /*
+ * awdl (aci_debug only): the AWDL interface as a network device, awdl0. The
+ * ACI probe drives it: its configure on interface 1 creates awdl0 with the
+ * configured address, its start puts the carrier on, its stop removes it.
+ *   0  off (default): the probe behaves as without this.
+ *   1  receive: the RX completion ring bound to interface 1 (as
+ *      awdl_rx_ring) is opened at configure and its frames go up awdl0.
+ *   2  and multicast transmit: AWDL's own TX completion ring and its
+ *      multicast TX ring (macOS's attachMCIPCRing) are opened at configure.
+ *   3  and unicast transmit: the first frame to a peer opens a firmware
+ *      link to it (AwdlOpenLink) and, once the firmware reports it open,
+ *      a TX ring bound to the peer's address.
+ */
+static int awdl;
+module_param(awdl, int, 0644);
+MODULE_PARM_DESC(awdl,
+		 "aci_debug only: AWDL as awdl0: 0 = off (default), 1 = receive, 2 = and multicast transmit, 3 = and unicast transmit (peer links)");
+#define AWDL_RX 1
+#define AWDL_TX_MC 2
+#define AWDL_TX_UC 3
+/*
+ * AWDL's TX completion ring: the data-tx pool's next ring after the
+ * station's 76, bound to interface 1. Its interrupt is the station's TX
+ * vector (macOS gives it its own MSI; Linux polls both from rx_napi).
+ */
+#define AWDL_TX_CR 77
+#define AWDL_TX_CR_VECTOR 193
+#define AWDL_TX_CR_OFFSET 0x280000
+#define AWDL_TX_CR_BIT 7
+/*
+ * AWDL's TX transfer rings, from the data-tx pool after the station's 25:
+ * 26 is the multicast ring, 27-33 one per peer (macOS opens one per peer
+ * and access category; these carry everything as best effort). Each has
+ * the station's 2048 descriptors but only AWDL_TR_BUFFERS buffers: a slot
+ * uses buffer slot % AWDL_TR_BUFFERS, and at most that many are in flight.
+ */
+#define AWDL_TR_FIRST 26
+#define AWDL_TR_COUNT 8
+#define AWDL_TR_MC 0
+#define AWDL_TR_SLOTS DATA_TX_SLOTS
+#define AWDL_TR_BUFFERS 256
+#define AWDL_TR_OFFSET 0x560000
+#define AWDL_TR_SPAN 0x10000
+#define AWDL_TR_BIT(i) (8 + (i))
+#define AWDL_TX_BUFFER (DATA_TX_BUFFER + DATA_TX_SLOTS * BUFFER_SIZE)
+static_assert(AWDL_TX_CR_OFFSET >= AWDL_RX_OFFSET + DATA_RX_SLOTS * 32);
+static_assert(AWDL_TX_CR_OFFSET + DATA_TX_SLOTS * 32 <= TR_BASE);
+static_assert(AWDL_TR_OFFSET >= 0x540000 + DATA_TX_SLOTS * 32);
+static_assert(AWDL_TR_OFFSET + AWDL_TR_COUNT * AWDL_TR_SPAN <= TX_BUFFER);
+static_assert(AWDL_TR_SLOTS * 32 <= AWDL_TR_SPAN);
+static_assert(AWDL_TX_BUFFER + AWDL_TR_COUNT * AWDL_TR_BUFFERS * BUFFER_SIZE <=
+	      CEN_ALPHA_WINDOW_SIZE);
+static_assert(AWDL_TR_BIT(AWDL_TR_COUNT - 1) < 32);
+
+/* One AWDL TX transfer ring. Under data_tx_lock. */
+struct awdl_tr {
+	/* The peer it is bound to (ff:ff:ff:ff:ff:ff: multicast). */
+	u8 mac[ETH_ALEN];
+	u16 sequence;
+	bool busy[AWDL_TR_BUFFERS];
+	u16 length[AWDL_TR_BUFFERS];
+	u32 submitted, completed, failed, dropped;
+};
+
+/*
  * The ACI header: interface index at 0x0d (macOS 27.3 WLANACIAdapter: station 0, AWDL 1, NAN 2,
  * hotspot/soft AP 4 in ACIHotspotAdapter).
  */
@@ -300,9 +364,14 @@ struct centauri_t6050_wifi {
 	u8 data_rx_bad_entry[32];
 	u32 data_rx_bad_first_tail;
 	u32 awdl_rx_received, awdl_rx_bad;
+	/* awdl: AWDL's TX rings (data_tx_lock) and their completion ring. */
+	struct awdl_tr awdl_tr[AWDL_TR_COUNT];
+	u32 awdl_tx_bad;
 };
 
 static int query_link_status(struct centauri_t6050_wifi *wifi);
+static int data_ring_open_client(struct centauri_t6050_wifi *wifi,
+				 unsigned int id, const u8 *client);
 
 static const u32 rx_buffer[5] = { 0, 0, 0x620000, 0x680000, 0x700000 };
 static const u16 ring_size[5] = { 0, 64, 192, 96, 192 };
@@ -788,10 +857,14 @@ static bool data_rx_pending(struct centauri_t6050_wifi *wifi)
 {
 	u32 open = READ_ONCE(wifi->data_rings_open);
 
-	return (open & BIT(4)) &&
-	       (index_read(wifi, 0, 207) != index_read(wifi, 2, 207) ||
-		((open & BIT(AWDL_RX_BIT)) &&
-		 index_read(wifi, 0, AWDL_RX_VECTOR) != index_read(wifi, 2, AWDL_RX_VECTOR)));
+	return ((open & BIT(4)) &&
+		(index_read(wifi, 0, 207) != index_read(wifi, 2, 207) ||
+		 ((open & BIT(AWDL_RX_BIT)) &&
+		  index_read(wifi, 0, AWDL_RX_VECTOR) !=
+			  index_read(wifi, 2, AWDL_RX_VECTOR)))) ||
+	       ((open & BIT(AWDL_TX_CR_BIT)) &&
+		index_read(wifi, 0, AWDL_TX_CR_VECTOR) !=
+			index_read(wifi, 2, AWDL_TX_CR_VECTOR));
 }
 
 /*
@@ -1051,6 +1124,99 @@ static void data_tx_run(struct centauri_t6050_wifi *wifi, bool defer)
 }
 
 /*
+ * awdl: reap AWDL's TX completion ring (77). Its entries name the transfer
+ * ring they complete (26-33) and count frames as the station's do. Caller
+ * holds data_tx_lock.
+ */
+static void awdl_tx_reap(struct centauri_t6050_wifi *wifi)
+{
+	unsigned int budget = DATA_TX_SLOTS;
+	u16 head, tail;
+	bool completed = false;
+
+	lockdep_assert_held(&wifi->data_tx_lock);
+	if (READ_ONCE(wifi->command_failed) || !data_ready(wifi, AWDL_TX_CR_BIT))
+		return;
+	head = index_read(wifi, 0, AWDL_TX_CR_VECTOR);
+	tail = index_read(wifi, 2, AWDL_TX_CR_VECTOR);
+	if (head >= DATA_TX_SLOTS || tail >= DATA_TX_SLOTS) {
+		wifi->awdl_tx_bad++;
+		return;
+	}
+	dma_rmb();
+	while (tail != head && budget--) {
+		u8 *entry = wifi->a.window + AWDL_TX_CR_OFFSET + tail * 32;
+		u16 ring = get_unaligned_le32(entry) >> 16;
+		u16 cookie = get_unaligned_le16(entry + 4);
+		u16 count = get_unaligned_le16(entry + 9);
+		u8 status = entry[12];
+		unsigned int first, i;
+		struct awdl_tr *tr;
+
+		if (ring < AWDL_TR_FIRST || ring >= AWDL_TR_FIRST + AWDL_TR_COUNT ||
+		    !data_tx_completion_span(cookie, count, entry[1], &first,
+					     &count) ||
+		    count > AWDL_TR_BUFFERS) {
+			if (!wifi->awdl_tx_bad++)
+				dev_info(&wifi->control->pdev->dev,
+					 "AWDL TX completion %u refused: %32ph\n",
+					 tail, entry);
+			break;
+		}
+		tr = &wifi->awdl_tr[ring - AWDL_TR_FIRST];
+		for (i = 0; i < count; i++) {
+			unsigned int buffer = (first + i) % AWDL_TR_BUFFERS;
+
+			if (!tr->busy[buffer])
+				continue;
+			tr->busy[buffer] = false;
+			tr->completed++;
+			if (status != 0 && status != 0x83)
+				tr->failed++;
+		}
+		tail = (tail + 1) % DATA_TX_SLOTS;
+		completed = true;
+	}
+	if (completed) {
+		index_write(wifi, 2, AWDL_TX_CR_VECTOR, tail);
+		dma_wmb();
+	}
+}
+
+/*
+ * awdl: open AWDL's TX completion ring and TX ring @i bound to @mac (NULL:
+ * the multicast ring). Caller holds wifi->lock.
+ */
+static int awdl_tr_open(struct centauri_t6050_wifi *wifi, unsigned int i,
+			const u8 *mac)
+{
+	u8 client[10];
+	int ret;
+
+	awdl_ring_client(client, 0, NULL);
+	ret = data_ring_open_client(wifi, AWDL_TX_CR, client);
+	if (ret)
+		return ret;
+	if (wifi->data_rings_open & BIT(AWDL_TR_BIT(i)))
+		return 0;
+	if (mac)
+		awdl_ring_client(client, 0, mac);
+	else
+		awdl_ring_client(client, 3, (const u8[ETH_ALEN]){ 0xff, 0xff,
+								 0xff, 0xff,
+								 0xff, 0xff });
+	spin_lock_bh(&wifi->data_tx_lock);
+	memset(&wifi->awdl_tr[i], 0, sizeof(wifi->awdl_tr[i]));
+	memcpy(wifi->awdl_tr[i].mac, client + 4, ETH_ALEN);
+	spin_unlock_bh(&wifi->data_tx_lock);
+	ret = data_ring_open_client(wifi, AWDL_TR_FIRST + i, client);
+	dev_info(&wifi->control->pdev->dev,
+		 "AWDL TX ring %u (%pM, completion ring %u): %d\n",
+		 AWDL_TR_FIRST + i, client + 4, AWDL_TX_CR, ret);
+	return ret;
+}
+
+/*
  * Power save costs throughput and latency while frames flow: hold it off
  * (ps_worker()) as soon as one direction carries PS_BUSY_FRAMES in a
  * PS_WINDOW, and give it back after PS_IDLE_TIME below PS_IDLE_FRAMES a
@@ -1124,6 +1290,7 @@ static int rx_poll(struct napi_struct *napi, int budget)
 	/* NAPI runs with bottom halves off: the plain lock calls suffice. */
 	spin_lock(&wifi->data_tx_lock);
 	data_tx_run(wifi, false);
+	awdl_tx_reap(wifi);
 	spin_unlock(&wifi->data_tx_lock);
 
 	__skb_queue_head_init(&frames);
@@ -1164,6 +1331,7 @@ static void data_kick(struct centauri_t6050_wifi *wifi)
 
 	spin_lock_bh(&wifi->data_tx_lock);
 	data_tx_run(wifi, false);
+	awdl_tx_reap(wifi);
 	spin_unlock_bh(&wifi->data_tx_lock);
 
 	if (READ_ONCE(wifi->rx_napi_on)) {
@@ -1449,6 +1617,16 @@ static void aci_halt_log(struct centauri_t6050_wifi *wifi, u32 stage)
 		 index_read(wifi, 0, AWDL_RX_VECTOR),
 		 index_read(wifi, 2, AWDL_RX_VECTOR), wifi->awdl_rx_received,
 		 wifi->awdl_rx_bad);
+	dev_info(dev,
+		 "AWDL halt study: AWDL TX CR %u (%s) head %u tail %u, MC TR %u host %u fw %u, submitted %u completed %u bad %u\n",
+		 AWDL_TX_CR,
+		 wifi->data_rings_open & BIT(AWDL_TX_CR_BIT) ? "open" : "not open",
+		 index_read(wifi, 0, AWDL_TX_CR_VECTOR),
+		 index_read(wifi, 2, AWDL_TX_CR_VECTOR), AWDL_TR_FIRST,
+		 index_read(wifi, 3, AWDL_TR_FIRST),
+		 index_read(wifi, 1, AWDL_TR_FIRST),
+		 wifi->awdl_tr[AWDL_TR_MC].submitted,
+		 wifi->awdl_tr[AWDL_TR_MC].completed, wifi->awdl_tx_bad);
 	first = wifi->aci_event_count > 8 ? wifi->aci_event_count - 8 : 0;
 	for (i = first; i < wifi->aci_event_count; i++) {
 		const struct aci_event_record *e =
@@ -4227,7 +4405,13 @@ static const struct net_device_ops net_ops = {
 	.ndo_set_mac_address = net_set_mac_address,
 };
 
-static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
+/*
+ * Open data ring @id. @client is the 10-byte client data that binds it to an
+ * interface (see centauri_awdl.h), or NULL for the station's (all zero; the
+ * AWDL RX completion ring gets its interface byte).
+ */
+static int data_ring_open_client(struct centauri_t6050_wifi *wifi,
+				 unsigned int id, const u8 *client)
 {
 	u8 message[0x34 + 10] = { 0 };
 	unsigned int vector, offset, size, bit, doorbell, irq;
@@ -4266,6 +4450,21 @@ static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
 		bit = AWDL_RX_BIT;
 		doorbell = 11;
 		irq = DATA_RX_VECTOR;
+	} else if (id == AWDL_TX_CR) {
+		vector = AWDL_TX_CR_VECTOR;
+		offset = AWDL_TX_CR_OFFSET;
+		size = DATA_TX_SLOTS;
+		bit = AWDL_TX_CR_BIT;
+		doorbell = 18;
+		irq = DATA_TX_VECTOR;
+	} else if (id >= AWDL_TR_FIRST && id < AWDL_TR_FIRST + AWDL_TR_COUNT) {
+		transfer = true;
+		vector = id;
+		offset = AWDL_TR_OFFSET + (id - AWDL_TR_FIRST) * AWDL_TR_SPAN;
+		size = AWDL_TR_SLOTS;
+		bit = AWDL_TR_BIT(id - AWDL_TR_FIRST);
+		doorbell = 18;
+		irq = DATA_TX_VECTOR;
 	} else if (id == 24 || id == 25 || id == 12) {
 		transfer = true;
 		vector = id;
@@ -4298,18 +4497,24 @@ static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
 	if (transfer) {
 		put_unaligned_le64(~0ULL, message + 0x10);
 		put_unaligned_le16(size, message + 0x18);
-		put_unaligned_le16(id == 12 ? 12 : 76, message + 0x1a);
+		put_unaligned_le16(id == 12 ? 12 : bit >= AWDL_TR_BIT(0) ?
+						   AWDL_TX_CR : 76,
+				   message + 0x1a);
 		put_unaligned_le16(doorbell, message + 0x1c);
 		put_unaligned_le16(id == 12 ? 0x220 : 0, message + 0x1e);
 		put_unaligned_le32(16, message + 0x20);
 		put_unaligned_le16(irq, message + 0x24);
+		if (client)
+			memcpy(message + 0x34, client, 10);
 	} else {
 		put_unaligned_le16(size, message + 0x10);
 		put_unaligned_le16(id == 15 || id == AWDL_RX_CR ? 12 : 0xffff,
 				   message + 0x12);
 		/* Client data: byte 1 = the interface's hardware index */
-		if (id == AWDL_RX_CR)
-			message[0x2c + 1] = 1;
+		if (client)
+			memcpy(message + 0x2c, client, 10);
+		else if (id == AWDL_RX_CR)
+			message[0x2c + 1] = AWDL_HW_INDEX;
 		put_unaligned_le16(doorbell, message + 0x14);
 		put_unaligned_le32(1, message + 0x18);
 		put_unaligned_le16(irq, message + 0x1c);
@@ -4351,6 +4556,11 @@ static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
 	spin_unlock_bh(lock);
 out:
 	return ret;
+}
+
+static int data_ring_open(struct centauri_t6050_wifi *wifi, unsigned int id)
+{
+	return data_ring_open_client(wifi, id, NULL);
 }
 
 static int data_start(struct centauri_t6050_wifi *wifi)
@@ -4533,7 +4743,7 @@ static ssize_t aci_write(struct file *file, const char __user *ubuf,
 	size_t reply_size = REPLY_SIZE;
 	u32 id;
 	u8 ifidx;
-	int ret;
+	int ret, level;
 
 	if (!READ_ONCE(aci_debug))
 		return -EPERM;
@@ -4558,12 +4768,23 @@ static ssize_t aci_write(struct file *file, const char __user *ubuf,
 		if (ifidx != ACI_IF_STATION)
 			wifi->aci_other_if = true;
 		ret = 0;
-		if (ifidx == 1 && id == 1 && READ_ONCE(awdl_rx_ring)) {
+		level = READ_ONCE(awdl);
+		/*
+		 * awdl: the shared data rings (as wlan0's open does: the RX
+		 * free ring 12 serves AWDL too), then AWDL's own, before the
+		 * firmware configures the interface, in macOS's order.
+		 */
+		if (ifidx == 1 && id == 1 && level >= AWDL_RX)
+			ret = data_start(wifi);
+		if (!ret && ifidx == 1 && id == 1 &&
+		    (READ_ONCE(awdl_rx_ring) || level >= AWDL_RX)) {
 			ret = data_ring_open(wifi, AWDL_RX_CR);
 			dev_info(&wifi->control->pdev->dev,
 				 "ACI probe: AWDL RX completion ring %u (vector %u, interface 1): %d\n",
 				 AWDL_RX_CR, AWDL_RX_VECTOR, ret);
 		}
+		if (!ret && ifidx == 1 && id == 1 && level >= AWDL_TX_MC)
+			ret = awdl_tr_open(wifi, AWDL_TR_MC, NULL);
 		wifi->command_ifidx = ifidx;
 		if (!ret)
 			ret = command_reply(wifi, id, buf + 8, count - 8,

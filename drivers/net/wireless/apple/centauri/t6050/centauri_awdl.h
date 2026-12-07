@@ -506,9 +506,10 @@ enum {
 	AWDL_SEQ_DEFAULT,	/* channel 6 only, as the firmware's default */
 	AWDL_SEQ_IDLE,
 	AWDL_SEQ_BUSY,
+	AWDL_SEQ_FOLLOW,	/* a peer's, awdl_follow_slots() */
 };
 #define AWDL_SEQ_SLOTS 16
-static const u8 awdl_seq_channels[3][AWDL_SEQ_SLOTS] = {
+static const u8 awdl_seq_channels[AWDL_SEQ_FOLLOW][AWDL_SEQ_SLOTS] = {
 	[AWDL_SEQ_DEFAULT] = { 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6 },
 	[AWDL_SEQ_IDLE] = { 6, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 },
 	[AWDL_SEQ_BUSY] = { 149, 149, 149, 149, 149, 149, 0, 0, 6,
@@ -543,6 +544,141 @@ static inline void awdl_seq_slots(u8 *out, u8 mode, u8 ch5)
 }
 
 /*
+ * Following a peer's channel sequence (airplay-21). When a macOS source
+ * streams AirPlay to a sink in solo mode, it moves its AWDL schedule to the
+ * channels it picked, in every slot ("RealTimeGroup", e.g. channel 6 x16
+ * from a Mac Studio not on Wi-Fi), and the sink follows: a macOS sink
+ * copies the sequence of the peer it plays for whenever that peer changes
+ * it (IO80211AWDLPeer::updateAwdlChanSeq -> IO80211AWDLPeerManager::
+ * followPeerChannelSequence, "P2P-Concur: AirPlay peer .. has changed its
+ * channel sequence to .., so following"), slot by slot, a 6 GHz channel
+ * it may not use becoming idle. Ours must also keep the N1 and the
+ * station alive (airdrop-19):
+ *   - only channel 6 and the 5 GHz AWDL channels the regulatory domain
+ *     allows at 80 MHz (@ok, @n_ok: 149, 44); any other slot is idle;
+ *   - at most AWDL_FOLLOW_5G_MAX slots on 5 GHz and no run of more than
+ *     AWDL_FOLLOW_5G_RUN: with 149 in all 16 slots a 6 GHz station lost
+ *     its beacons within 10 s; past either limit the slots of macOS's own
+ *     wide schedule that leave the station its time (6, 7, 14, 15 idle,
+ *     8 channel 6: AWDL_SEQ_BUSY) are put back. Channel 6 in every slot is
+ *     fine: it runs on the 2.4 GHz radio and leaves the station's alone
+ *     (the firmware's default sequence, RTT 2.4 ms);
+ *   - few changes between 2.4 and 5 GHz a cycle: each one moves the
+ *     peers' TX queues between the two radios, and 4 a cycle with 5 GHz
+ *     in most slots halted the TX CPU once in 1.5 GB (airdrop-19). With
+ *     more than AWDL_FOLLOW_BUSY slots on 5 GHz and more than 2 changes,
+ *     one 2.4 GHz slot is kept (0 or 8, as macOS's wide schedule, or the
+ *     first) and the others go idle; otherwise past AWDL_FOLLOW_SWITCHES
+ *     (our own "Low Power" schedule has 4), the band with fewer slots goes
+ *     idle, slot 0 apart;
+ *   - slot 0 is never idle: an idle one gets channel 6 first, as macOS's
+ *     convertAndSetChSeqIntoSyncParams puts the master channel there;
+ *     the steps above never idle it, so every limit holds for the result.
+ * @seq is the value of the peer's channel sequence TLV (air TLV 0x12):
+ * count - 1, encoding (0: a channel per byte; 1: big-endian chanspecs,
+ * the channel in the low byte; 3: {channel, operating class}), duplicate
+ * count, step count, le16 fill, the slots. Only 16-slot sequences are
+ * followed. Returns false when the peer's sequence cannot be read or has
+ * no slot left in common with what we may run; @out (AWDL_SEQ_SLOTS) is
+ * then undefined.
+ */
+#define AWDL_FOLLOW_5G_MAX 11
+#define AWDL_FOLLOW_5G_RUN 6
+#define AWDL_FOLLOW_SWITCHES 4
+#define AWDL_FOLLOW_BUSY 4
+
+static inline unsigned int awdl_seq_switches(const u8 *slots)
+{
+	unsigned int n = 0, i, prev = AWDL_SEQ_SLOTS;
+
+	/* band changes between consecutive non-idle slots, round the cycle */
+	for (i = 0; i < 2 * AWDL_SEQ_SLOTS; i++) {
+		unsigned int s = i % AWDL_SEQ_SLOTS;
+
+		if (!slots[s])
+			continue;
+		if (prev < AWDL_SEQ_SLOTS && i >= AWDL_SEQ_SLOTS &&
+		    (slots[prev] > 14) != (slots[s] > 14))
+			n++;
+		prev = s;
+	}
+	return n;
+}
+
+static inline bool awdl_follow_slots(u8 *out, const u8 *seq, size_t len,
+				     const u8 *ok, unsigned int n_ok)
+{
+	unsigned int i, five = 0, two = 0, run = 0, longest = 0, common = 0;
+	u8 enc;
+
+	if (len < 6 || seq[0] != AWDL_SEQ_SLOTS - 1)
+		return false;
+	enc = seq[1];
+	if (len < 6 + AWDL_SEQ_SLOTS * (enc == 0 ? 1 : 2) ||
+	    (enc != 0 && enc != 1 && enc != 3))
+		return false;
+	for (i = 0; i < AWDL_SEQ_SLOTS; i++) {
+		u8 c = enc == 0 ? seq[6 + i] :
+		       enc == 1 ? seq[6 + 2 * i + 1] : seq[6 + 2 * i];
+		/* encoding 3: operating classes 131 and up are 6 GHz */
+		bool allowed = c == 6 && (enc != 3 || seq[7 + 2 * i] < 131);
+
+		for (unsigned int k = 0; k < n_ok && !allowed; k++)
+			allowed = ok[k] && c == ok[k] &&
+				  (enc != 3 || seq[7 + 2 * i] < 131);
+		out[i] = allowed ? c : 0;
+		common += allowed;
+	}
+	if (!common)
+		return false;
+	if (!out[0])
+		out[0] = 6;
+	for (i = 0; i < 2 * AWDL_SEQ_SLOTS; i++) {
+		if (out[i % AWDL_SEQ_SLOTS] > 14)
+			longest = max(longest, ++run);
+		else
+			run = 0;
+	}
+	for (i = 0; i < AWDL_SEQ_SLOTS; i++) {
+		five += out[i] > 14;
+		two += out[i] && out[i] <= 14;
+	}
+	if (five > AWDL_FOLLOW_5G_MAX || longest > AWDL_FOLLOW_5G_RUN) {
+		static const u8 station[] = { 6, 7, 14, 15 };
+
+		for (i = 0; i < ARRAY_SIZE(station); i++)
+			out[station[i]] = 0;
+		if (out[8] > 14)
+			out[8] = 6;
+		five = two = 0;
+		for (i = 0; i < AWDL_SEQ_SLOTS; i++) {
+			five += out[i] > 14;
+			two += out[i] && out[i] <= 14;
+		}
+	}
+	if (five > AWDL_FOLLOW_BUSY && awdl_seq_switches(out) > 2) {
+		unsigned int keep = out[0] <= 14 ? 0 :
+				    out[8] && out[8] <= 14 ? 8 : AWDL_SEQ_SLOTS;
+
+		for (i = 0; i < AWDL_SEQ_SLOTS; i++) {
+			if (!out[i] || out[i] > 14)
+				continue;
+			if (keep == AWDL_SEQ_SLOTS)
+				keep = i;
+			else if (i != keep)
+				out[i] = 0;
+		}
+	} else if (awdl_seq_switches(out) > AWDL_FOLLOW_SWITCHES) {
+		bool drop5 = five < two;
+
+		for (i = 1; i < AWDL_SEQ_SLOTS; i++)
+			if (out[i] && (out[i] > 14) == drop5)
+				out[i] = 0;
+	}
+	return true;
+}
+
+/*
  * Put @chan into 0xff04's value @sync (AWDL_SYNC_COPY bytes) as its channel
  * sequence in encoding 0 (one channel per slot), the firmware's own form.
  * The firmware keeps this sequence apart from the one it runs (ff12's) and
@@ -569,7 +705,7 @@ static inline bool awdl_sync_sequence(u8 *sync, const u8 *chan)
  * caches us (and sends us unicast) only with HT or VHT capabilities
  * ("have HTorVHT:0"), and answers ND/IP only with the data path state:
  *   0x0c data path state, macOS's 47-byte legacy payload: le16 flags
- *        0x8b03, country (3), le16 social channel map (1 channel 6, 2 44,
+ *        (AWDL_DPS_FLAGS, below), country (3), le16 social channel map (1 channel 6, 2 44,
  *        4 149: 5 with our sequences, 1 with the firmware's), the station's
  *        BSSID and le16 channel (0 on 6 GHz, as macOS), our AWDL address,
  *        le16 4, le32 unicast options 0, le16 extension flags 0x0925,
@@ -580,6 +716,31 @@ static inline bool awdl_sync_sequence(u8 *sync, const u8 *chan)
  *   0x15 version: 0xa2 (macOS 27.3), device class 1.
  */
 #define AWDL_TEMPLATE_SIZE (3 + 47 + 3 + 28 + 3 + 14 + 3 + 2)
+/* Where the data path state's flags are in the template */
+#define AWDL_TEMPLATE_DPS_FLAGS 3
+
+/*
+ * Data path state flags (IO80211AWDLPeerManager::fillLegacyDataPathPayload,
+ * macOS 27.3; a peer reads them in
+ * IO80211AWDLPeer::parseAwdlDataPathTLVAndTakeAction). Every macOS peer
+ * starts from 0x8b03. An AirPlay sink (an Apple TV, a Mac with AirPlay
+ * Receiver on; IO80211's "airplaySink" AWDL control from userspace) adds:
+ *   0x0040 AirPlay sink (IO80211AWDLPeer::isAirplaySink);
+ *   0x0080 follow channel sequence, only with 0x0040: "follow mine": a
+ *          source that streams to this sink copies the sink's channel
+ *          sequence (setAirPlayState -> followPeerChannelSequence, again at
+ *          each change: updateAwdlChanSeq), and the sink keeps its own;
+ *   0x0400 AirPlay solo mode (no usable infrastructure network): the
+ *          source picks the channels itself (calculateDataChannelsFor-
+ *          AirplaySolo) and runs them in every slot ("RealTimeGroup").
+ * A source registers AirPlay traffic to a peer only if it has 0x0040 and
+ * 0x0400 or 0x0080 (IO80211AWDLPeerManager::airplayToATVAllowed, else "Peer
+ * .. is not an Apple TV" and the connect fails before any packet).
+ */
+#define AWDL_DPS_FLAGS 0x8b03
+#define AWDL_DPS_AIRPLAY_SINK 0x0040
+#define AWDL_DPS_FOLLOW_ME 0x0080
+#define AWDL_DPS_AIRPLAY_SOLO 0x0400
 static const u8 awdl_own_vht[AWDL_VHT_IE_SIZE] = {
 	0xbf, 0x0c, 0x76, 0xf0, 0xb1, 0x13, 0xfa, 0xff, 0x00, 0x00, 0xfa, 0xff,
 	0x00, 0x20 };
@@ -593,13 +754,13 @@ static inline u8 *awdl_air_tlv(u8 *out, u8 type, u16 length)
 
 static inline size_t awdl_template(u8 *out, const u8 *own, const u8 *bssid,
 				   u16 infra_channel, const u8 *country,
-				   const u8 *vht, u16 social)
+				   const u8 *vht, u16 social, u16 flags)
 {
 	u8 *v = out;
 
 	memset(out, 0, AWDL_TEMPLATE_SIZE);
 	v = awdl_air_tlv(v, 0x0c, 47);
-	put_unaligned_le16(0x8b03, v);
+	put_unaligned_le16(flags, v);
 	v[2] = country[0];
 	v[3] = country[1];
 	put_unaligned_le16(social, v + 5);
@@ -714,7 +875,7 @@ static inline size_t awdl_start_payload(u8 *out, const u8 *caps, size_t size,
  * CAP_NET_ADMIN.
  */
 #define AWDL_GENL_NAME "centauri_awdl"
-#define AWDL_GENL_VERSION 1
+#define AWDL_GENL_VERSION 2
 #define AWDL_GENL_MCGRP "events"
 enum {
 	AWDL_NL_CMD_UNSPEC,
@@ -723,6 +884,7 @@ enum {
 	AWDL_NL_CMD_GET_STATE,
 	AWDL_NL_CMD_GET_PEERS,
 	AWDL_NL_CMD_EVENT,
+	AWDL_NL_CMD_SET_ROLE,	/* v2 */
 };
 enum {
 	AWDL_NL_ATTR_UNSPEC,
@@ -737,6 +899,11 @@ enum {
 	AWDL_NL_ATTR_CHANNEL,
 	AWDL_NL_ATTR_RINGS_FREE,
 	AWDL_NL_ATTR_PEERS,
+	/* v2 */
+	AWDL_NL_ATTR_AIRPLAY,
+	AWDL_NL_ATTR_FOLLOW,
+	AWDL_NL_ATTR_SEQUENCE,
+	AWDL_NL_ATTR_DPS_FLAGS,
 	__AWDL_NL_ATTR_MAX,
 };
 #define AWDL_NL_ATTR_MAX (__AWDL_NL_ATTR_MAX - 1)

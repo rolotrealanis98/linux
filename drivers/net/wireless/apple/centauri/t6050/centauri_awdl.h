@@ -452,9 +452,11 @@ static inline void awdl_election(u8 *out, const struct awdl_sync_info *p,
  *   0xfe02, 0xfe03: the air TLVs the firmware adds to our PSF and MIF;
  *   0xff04: 71 bytes from the start of the default's value, whatever
  *       follows it in the reply included (getAwdlDefaultValuesFromDevice
- *       copies 0x47 bytes);
- *   0xff12: the default channel sequence (38 bytes), sent explicitly:
- *       without it a peer ACKs nothing we send (airdrop-11 arm u3).
+ *       copies 0x47 bytes), its channel sequence (value offset 33) set to
+ *       ff12's channels (awdl_sync_sequence());
+ *   0xff12: the channel sequence (38 bytes, awdl_sequence()), sent
+ *       explicitly: without it a peer ACKs nothing we send (airdrop-11
+ *       arm u3).
  */
 #define AWDL_START_PREFIX_LEN 5
 #define AWDL_TLV_GENERAL 0xfe08
@@ -467,11 +469,108 @@ static inline void awdl_election(u8 *out, const struct awdl_sync_info *p,
 #define AWDL_SEQUENCE_SIZE 38
 
 /*
+ * AWDL channel sequences (airdrop-19): 16 slots, one availability window
+ * (16 TU) each, counted from the tree's AW sequence. A slot is a channel
+ * or 0, idle: the radio serves the station then.
+ *
+ * The firmware's default is channel 6 in all 16 slots: the 2.4 GHz radio
+ * only, which leaves the station's 5/6 GHz radio alone but holds AWDL data
+ * to ~0.6 MB/s (20 MHz, and an Apple peer is on 6 in only 2 slots of 16).
+ * Apple peers (macOS 27.3, iOS) advertise 6 in slots 0 and 8 and 149 at
+ * 80 MHz (operating class 128) in 2 and 10, idle elsewhere (IO80211's
+ * "Low Power" state); a Mac sending or receiving a large file moves to
+ * 149 in 11 slots (IO80211's "Data + Infra Idle" template: 149 x6,
+ * infrastructure x2, 6, 149 x5, infrastructure x2) for as long as it has
+ * data for the peer. A Mac uses 149 for data only when the peer's
+ * sequence has 149 in some slot
+ * (IO80211AWDLPeer::calculateHighestAllowedChannel); a peer on 6 only
+ * pins it to 6.
+ *
+ * AWDL_SEQ_IDLE and AWDL_SEQ_BUSY are those two schedules as macOS builds
+ * them on this chip when the station cannot share its channel (6 GHz):
+ * idle where the template has the infrastructure channel. Idle slots go
+ * to the station; 2.4 GHz and 5 GHz slots run on different radios
+ * (LMACs), and the TX CPU moves a peer's queues between them at each
+ * change: with channel 6 in the idle slots (4 such changes a cycle, as
+ * the Studio's Broadcom part advertises) the N1 TX CPU asserted once
+ * under load (hwtdq_mgr.c-767 hwtdq_mgr_set_owner_lmac_for_hwtdq_type,
+ * airdrop-19); macOS's busy pattern has 2. With 149 in all 16 slots a
+ * 6 GHz station lost its AP's beacons and disconnected within 10 s; with
+ * AWDL_SEQ_BUSY it keeps up (RTT ~130 ms while data moves).
+ * Measured to a Mac Studio over TCP (MB/s, Mac -> us / us -> Mac): default
+ * 0.64 / 0.76, idle 5-9, busy 40-51 / 27-33.
+ * 149 stands for the 5 GHz AWDL channel: 149, or 44 where 149 may not be
+ * used (IO80211's selectChannelsToUseForAWDL), or none: the default then.
+ */
+enum {
+	AWDL_SEQ_DEFAULT,	/* channel 6 only, as the firmware's default */
+	AWDL_SEQ_IDLE,
+	AWDL_SEQ_BUSY,
+};
+#define AWDL_SEQ_SLOTS 16
+static const u8 awdl_seq_channels[3][AWDL_SEQ_SLOTS] = {
+	[AWDL_SEQ_DEFAULT] = { 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6 },
+	[AWDL_SEQ_IDLE] = { 6, 0, 149, 0, 0, 0, 0, 0, 6, 0, 149, 0, 0, 0, 0, 0 },
+	[AWDL_SEQ_BUSY] = { 149, 149, 149, 149, 149, 149, 0, 0, 6,
+			    149, 149, 149, 149, 149, 0, 0 },
+};
+
+/*
+ * 0xff12's value for @chan (AWDL_SEQ_SLOTS channels, 0 = idle): count - 1,
+ * encoding 3 (channel, operating class), duplicate count 0, step count 3,
+ * fill 0xffff, then the slots, as Apple peers send it: 2.4 GHz channels in
+ * operating class 81 (20 MHz), 5 GHz ones in 128 (80 MHz).
+ */
+static inline void awdl_sequence(u8 *out, const u8 *chan)
+{
+	memset(out, 0, AWDL_SEQUENCE_SIZE);
+	out[0] = AWDL_SEQ_SLOTS - 1;
+	out[1] = 3;
+	out[3] = 3;
+	put_unaligned_le16(0xffff, out + 4);
+	for (unsigned int i = 0; i < AWDL_SEQ_SLOTS; i++) {
+		out[6 + 2 * i] = chan[i];
+		out[7 + 2 * i] = !chan[i] ? 0 : chan[i] <= 14 ? 81 : 128;
+	}
+}
+
+/* AWDL_SEQ_* @mode's slots into @out, with @ch5 (149 or 44) for 149 */
+static inline void awdl_seq_slots(u8 *out, u8 mode, u8 ch5)
+{
+	for (unsigned int i = 0; i < AWDL_SEQ_SLOTS; i++)
+		out[i] = awdl_seq_channels[mode][i] == 149 ? ch5 :
+			 awdl_seq_channels[mode][i];
+}
+
+/*
+ * Put @chan into 0xff04's value @sync (AWDL_SYNC_COPY bytes) as its channel
+ * sequence in encoding 0 (one channel per slot), the firmware's own form.
+ * The firmware keeps this sequence apart from the one it runs (ff12's) and
+ * checks, at the end of every AciStartInterface and
+ * AciSetInterfaceConfiguration, that the two name the same primary channel
+ * in each of its non-idle slots; a mismatch is an assert (UMAC 0x5312b8,
+ * firmware halt). So ff12 never goes without a matching ff04, as macOS's
+ * sendAWDLSynchronizationChannelSequence. The ff04 handler takes a sequence
+ * only when its stored one has 16 slots and the new one is in encoding 0
+ * or 1 (airdrop-6). Returns false when @sync is not in that form.
+ */
+static inline bool awdl_sync_sequence(u8 *sync, const u8 *chan)
+{
+	if (sync[33] != AWDL_SEQ_SLOTS - 1 || sync[34] > 1)
+		return false;
+	sync[34] = 0;
+	sync[35] = 0;
+	memcpy(sync + 39, chan, AWDL_SEQ_SLOTS);
+	return true;
+}
+
+/*
  * The air TLVs for 0xfe02/0xfe03 (the probe's "minht" set): a macOS peer
  * caches us (and sends us unicast) only with HT or VHT capabilities
  * ("have HTorVHT:0"), and answers ND/IP only with the data path state:
  *   0x0c data path state, macOS's 47-byte legacy payload: le16 flags
- *        0x8b03, country (3), le16 social channel map 1, the station's
+ *        0x8b03, country (3), le16 social channel map (1 channel 6, 2 44,
+ *        4 149: 5 with our sequences, 1 with the firmware's), the station's
  *        BSSID and le16 channel (0 on 6 GHz, as macOS), our AWDL address,
  *        le16 4, le32 unicast options 0, le16 extension flags 0x0925,
  *        le16 0, le32 master counter 0, three le32 0;
@@ -494,7 +593,7 @@ static inline u8 *awdl_air_tlv(u8 *out, u8 type, u16 length)
 
 static inline size_t awdl_template(u8 *out, const u8 *own, const u8 *bssid,
 				   u16 infra_channel, const u8 *country,
-				   const u8 *vht)
+				   const u8 *vht, u16 social)
 {
 	u8 *v = out;
 
@@ -503,7 +602,7 @@ static inline size_t awdl_template(u8 *out, const u8 *own, const u8 *bssid,
 	put_unaligned_le16(0x8b03, v);
 	v[2] = country[0];
 	v[3] = country[1];
-	put_unaligned_le16(1, v + 5);
+	put_unaligned_le16(social, v + 5);
 	memcpy(v + 7, bssid, ETH_ALEN);
 	put_unaligned_le16(infra_channel, v + 13);
 	memcpy(v + 15, own, ETH_ALEN);
@@ -565,12 +664,15 @@ static inline u8 *awdl_put_tlv(u8 *out, u16 tag, const u8 *value, u16 length)
 
 /*
  * Build the start payload into @out (AWDL_START_MAX bytes) from the
- * firmware's defaults (@caps, @size) and the template (@tpl, @tpl_len).
- * Returns its length, or 0 when the defaults lack a TLV it needs.
+ * firmware's defaults (@caps, @size), the template (@tpl, @tpl_len) and
+ * the values of 0xff04 (@sync, AWDL_SYNC_COPY bytes) and 0xff12 (@seq,
+ * AWDL_SEQUENCE_SIZE bytes). Returns its length, or 0 when the defaults
+ * lack a TLV it needs.
  */
 static inline size_t awdl_start_payload(u8 *out, const u8 *caps, size_t size,
 					u32 self_metric, const u8 *tpl,
-					size_t tpl_len)
+					size_t tpl_len, const u8 *sync,
+					const u8 *seq)
 {
 	static const struct {
 		u16 tag, length;
@@ -581,7 +683,6 @@ static inline size_t awdl_start_payload(u8 *out, const u8 *caps, size_t size,
 		{ AWDL_TLV_MIF_SYNC, 20 },
 	};
 	static const u8 prefix[AWDL_START_PREFIX_LEN] = { 0x02, 0x06 };
-	u8 sync[AWDL_SYNC_COPY] = {};
 	u8 *p = out;
 	u16 length;
 	int at;
@@ -601,15 +702,8 @@ static inline size_t awdl_start_payload(u8 *out, const u8 *caps, size_t size,
 	}
 	p = awdl_put_tlv(p, AWDL_TLV_PSF_EXTRA, tpl, tpl_len);
 	p = awdl_put_tlv(p, AWDL_TLV_MIF_EXTRA, tpl, tpl_len);
-	at = awdl_caps_find(caps, size, AWDL_TLV_SYNC, &length);
-	if (at < 0)
-		return 0;
-	memcpy(sync, caps + at, min_t(size_t, AWDL_SYNC_COPY, size - at));
 	p = awdl_put_tlv(p, AWDL_TLV_SYNC, sync, AWDL_SYNC_COPY);
-	at = awdl_caps_find(caps, size, AWDL_TLV_SEQUENCE, &length);
-	if (at < 0 || length < AWDL_SEQUENCE_SIZE)
-		return 0;
-	p = awdl_put_tlv(p, AWDL_TLV_SEQUENCE, caps + at, AWDL_SEQUENCE_SIZE);
+	p = awdl_put_tlv(p, AWDL_TLV_SEQUENCE, seq, AWDL_SEQUENCE_SIZE);
 	return p - out;
 }
 

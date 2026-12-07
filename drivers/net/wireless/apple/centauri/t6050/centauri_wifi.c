@@ -172,6 +172,25 @@ module_param(awdl_self_metric, uint, 0644);
 MODULE_PARM_DESC(awdl_self_metric,
 		 "awdl_sync: our own election metric (macOS's default: 65)");
 /*
+ * awdl_seq: the AWDL channel sequence (centauri_awdl.h, airdrop-19).
+ * 2 (default) = AWDL_SEQ_IDLE, AWDL_SEQ_BUSY while awdl0 moves at least
+ * AWDL_SEQ_BUSY_RATE, until AWDL_SEQ_HOLD after it stopped (macOS widens
+ * its sequence for a transfer the same way); 1 = AWDL_SEQ_IDLE only;
+ * 3 = AWDL_SEQ_BUSY only (tests); 0 = channel 6 only (the firmware's
+ * default sequence at start, as before). Other values act as 2. A change
+ * applies at once while AWDL runs; the social channel map our frames
+ * carry follows at the next start.
+ */
+static int awdl_seq = 2;
+module_param(awdl_seq, int, 0644);
+MODULE_PARM_DESC(awdl_seq,
+		 "awdl only: AWDL channel sequence: 2 = 6 + 149/80 MHz, widened to 149 while data moves (default); 1 = 6 + 149 only; 3 = widened only; 0 = channel 6 only (the firmware's default)");
+#define AWDL_SEQ_BUSY_RATE 1000000
+#define AWDL_SEQ_HOLD (3 * HZ)
+#define AWDL_SEQ_PERIOD (HZ / 2)
+#define AWDL_SEQ_RETRY (10 * HZ)
+#define AWDL_SEQ_TRIES 3
+/*
  * Variants of the peer link, for A/B on the attended boot (all 0 = as
  * airdrop-10). awdl_link_dps: add macOS's 0xff0c data path state TLV to
  * AwdlOpenLink (what macOS sends for an HE peer). awdl_link_swap: swap
@@ -562,6 +581,20 @@ struct centauri_t6050_wifi {
 	int awdl_sync_ret;
 	/* The last country cfg80211 named (wifi->lock), for the data path state */
 	u8 awdl_country[2];
+	/*
+	 * awdl_seq (wifi->lock): the 0xff04 value AWDL started with (its
+	 * sequence replaced at each change), the sequence the firmware runs
+	 * (AWDL_SEQ_*), how often it changed, the last result and failure,
+	 * and the awdl0 byte count, its time and the end of the busy hold.
+	 */
+	u8 awdl_sync_value[AWDL_SYNC_COPY];
+	bool awdl_seq_ok;
+	u8 awdl_ch5;
+	u8 awdl_seq_mode;
+	u32 awdl_seq_changes, awdl_seq_fails;
+	int awdl_seq_ret;
+	unsigned long awdl_seq_failed_at, awdl_seq_at, awdl_busy_until;
+	u64 awdl_seq_bytes;
 	/* awdl_neigh: the peers awdl0 keeps a neighbour for (awdl_mutex) */
 	struct {
 		u8 mac[ETH_ALEN];
@@ -5836,6 +5869,169 @@ static bool awdl_sync_run(struct centauri_t6050_wifi *wifi)
 }
 
 /*
+ * The 5 GHz channel for our sequences: 149 where the regulatory domain
+ * lets us transmit on it at 80 MHz, else 44, else 0 (none: channel 6 only).
+ */
+static u8 awdl_channel_5g(struct centauri_t6050_wifi *wifi)
+{
+	static const struct {
+		u16 freq;
+		u8 chan;
+	} pick[] = { { 5745, 149 }, { 5220, 44 } };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(pick); i++) {
+		struct ieee80211_channel *c =
+			ieee80211_get_channel(wifi->wiphy, pick[i].freq);
+
+		if (c && !(c->flags & (IEEE80211_CHAN_DISABLED |
+				       IEEE80211_CHAN_NO_IR |
+				       IEEE80211_CHAN_RADAR |
+				       IEEE80211_CHAN_NO_80MHZ)))
+			return pick[i].chan;
+	}
+	return 0;
+}
+
+static const char *awdl_seq_name(u8 mode)
+{
+	static const char *const names[] = { "6 only (firmware default)",
+					     "6 + 5 GHz 80 MHz", "5 GHz 80 MHz wide" };
+
+	return mode < ARRAY_SIZE(names) ? names[mode] : "?";
+}
+
+/*
+ * AciSetInterfaceConfiguration with 0xff12 for AWDL_SEQ_* @mode and the
+ * start's 0xff04 (@sync, updated) carrying the same sequence
+ * (awdl_sync_sequence(): the firmware asserts when they differ), as
+ * macOS's sendAWDLSynchronizationChannelSequence. Caller holds wifi->lock.
+ */
+static int awdl_seq_send(struct centauri_t6050_wifi *wifi, u8 mode, u8 *sync)
+{
+	u8 payload[4 + AWDL_SEQUENCE_SIZE + 4 + AWDL_SYNC_COPY];
+	u8 seq[AWDL_SEQUENCE_SIZE], slots[AWDL_SEQ_SLOTS];
+	int ret;
+
+	awdl_seq_slots(slots, mode, wifi->awdl_ch5);
+	if (!awdl_sync_sequence(sync, slots))
+		return -EOPNOTSUPP;
+	awdl_sequence(seq, slots);
+	awdl_put_tlv(awdl_put_tlv(payload, AWDL_TLV_SEQUENCE, seq,
+				  AWDL_SEQUENCE_SIZE),
+		     AWDL_TLV_SYNC, sync, AWDL_SYNC_COPY);
+	wifi->command_ifidx = AWDL_HW_INDEX;
+	ret = command(wifi, AWDL_CMD_SET_CONFIG, payload, sizeof(payload));
+	wifi->command_ifidx = ACI_IF_STATION;
+	return ret;
+}
+
+/*
+ * Run AWDL_SEQ_* @mode. The firmware takes 0xff04's sequence before it
+ * applies 0xff12's, and skips its check when the second fails: a refused
+ * change can leave the two apart, which the next interface configuration
+ * (awdl_sync_run()'s, within a second) would find and assert on. So a
+ * refusal sends the running pair again at once; when that fails too,
+ * sequences stop for this start (awdl_seq_ok). Caller holds wifi->lock.
+ */
+static int awdl_seq_program(struct centauri_t6050_wifi *wifi, u8 mode)
+{
+	u8 sync[AWDL_SYNC_COPY];
+	int ret, back;
+
+	lockdep_assert_held(&wifi->lock);
+	if (!wifi->awdl_seq_ok || (mode != AWDL_SEQ_DEFAULT && !wifi->awdl_ch5))
+		return -EOPNOTSUPP;
+	memcpy(sync, wifi->awdl_sync_value, AWDL_SYNC_COPY);
+	ret = awdl_seq_send(wifi, mode, sync);
+	if (!ret) {
+		memcpy(wifi->awdl_sync_value, sync, AWDL_SYNC_COPY);
+		wifi->awdl_seq_mode = mode;
+		wifi->awdl_seq_changes++;
+		return 0;
+	}
+	if (ret != -EREMOTEIO || wifi->command_failed)
+		return ret;
+	memcpy(sync, wifi->awdl_sync_value, AWDL_SYNC_COPY);
+	back = awdl_seq_send(wifi, wifi->awdl_seq_mode, sync);
+	if (back) {
+		wifi->awdl_seq_ok = false;
+		dev_warn(&wifi->control->pdev->dev,
+			 "AWDL: channel sequence %s refused, and %s again: %d (firmware status %u); sequences off until AWDL starts again\n",
+			 awdl_seq_name(mode), awdl_seq_name(wifi->awdl_seq_mode),
+			 back, back == -EREMOTEIO ? wifi->reply_status : 0);
+	}
+	return ret;
+}
+
+/*
+ * awdl_seq: the sequence awdl_seq asks for, AWDL_SEQ_BUSY while awdl0
+ * moves AWDL_SEQ_BUSY_RATE or more (over at least AWDL_SEQ_PERIOD: the
+ * worker also runs at once on link events) and for AWDL_SEQ_HOLD after.
+ * A refused change is tried again after AWDL_SEQ_RETRY, AWDL_SEQ_TRIES
+ * times in a row at most. Returns true while the busy sequence runs, so
+ * that the worker comes back soon. Caller holds wifi->lock.
+ */
+static bool awdl_seq_run(struct centauri_t6050_wifi *wifi)
+{
+	struct net_device *adev = READ_ONCE(wifi->awdl_dev);
+	unsigned long now = jiffies;
+	int param = READ_ONCE(awdl_seq), ret;
+	u64 bytes, rate = 0;
+	u8 want;
+
+	lockdep_assert_held(&wifi->lock);
+	/* awdl_destroy() frees awdl0 only after it took wifi->lock */
+	if (!wifi->awdl_started || !adev || !wifi->awdl_seq_ok ||
+	    !wifi->awdl_ch5 || READ_ONCE(wifi->stopping) ||
+	    wifi->command_failed || !wifi->configured)
+		return false;
+	bytes = (u64)READ_ONCE(adev->stats.rx_bytes) +
+		READ_ONCE(adev->stats.tx_bytes);
+	if (!wifi->awdl_seq_at || bytes < wifi->awdl_seq_bytes) {
+		/* the first sample, or another awdl0: a new baseline */
+		wifi->awdl_seq_bytes = bytes;
+		wifi->awdl_seq_at = now ?: 1;
+	} else if (time_after_eq(now, wifi->awdl_seq_at + AWDL_SEQ_PERIOD)) {
+		rate = div64_u64((bytes - wifi->awdl_seq_bytes) * HZ,
+				 now - wifi->awdl_seq_at);
+		if (rate >= AWDL_SEQ_BUSY_RATE)
+			wifi->awdl_busy_until = now + AWDL_SEQ_HOLD;
+		wifi->awdl_seq_bytes = bytes;
+		wifi->awdl_seq_at = now ?: 1;
+	}
+	switch (param) {
+	case 0:
+		want = AWDL_SEQ_DEFAULT;
+		break;
+	case 1:
+		want = AWDL_SEQ_IDLE;
+		break;
+	case 3:
+		want = AWDL_SEQ_BUSY;
+		break;
+	default:
+		want = time_before(now, wifi->awdl_busy_until) ? AWDL_SEQ_BUSY :
+								  AWDL_SEQ_IDLE;
+	}
+	if (want == wifi->awdl_seq_mode ||
+	    wifi->awdl_seq_fails >= AWDL_SEQ_TRIES ||
+	    (wifi->awdl_seq_fails &&
+	     time_before(now, wifi->awdl_seq_failed_at + AWDL_SEQ_RETRY)))
+		return wifi->awdl_seq_mode == AWDL_SEQ_BUSY;
+	ret = awdl_seq_program(wifi, want);
+	wifi->awdl_seq_ret = ret;
+	wifi->awdl_seq_fails = ret ? wifi->awdl_seq_fails + 1 : 0;
+	wifi->awdl_seq_failed_at = now;
+	if (ret || wifi->awdl_seq_changes <= 16 ||
+	    !(wifi->awdl_seq_changes % 64))
+		dev_info(&wifi->control->pdev->dev,
+			 "AWDL: channel sequence %s (awdl0 %llu bytes/s, change %u): %d (firmware status %u)\n",
+			 awdl_seq_name(want), rate, wifi->awdl_seq_changes, ret,
+			 ret == -EREMOTEIO ? wifi->reply_status : 0);
+	return wifi->awdl_seq_mode == AWDL_SEQ_BUSY;
+}
+
+/*
  * awdl_neigh: make or remove the permanent neighbour for peer @mac at
  * fe80::<EUI-64 of @mac> on @dev. Returns 0 or -errno.
  */
@@ -5960,11 +6156,12 @@ static void awdl_worker(struct work_struct *work)
 	}
 	waiting = awdl_links_run(wifi);
 	syncing = false;
-	if (READ_ONCE(awdl_sync)) {
-		mutex_lock(&wifi->lock);
+	mutex_lock(&wifi->lock);
+	if (READ_ONCE(awdl_sync))
 		syncing = awdl_sync_run(wifi);
-		mutex_unlock(&wifi->lock);
-	}
+	/* awdl_seq: a busy sequence is watched as often as the sync */
+	syncing |= awdl_seq_run(wifi);
+	mutex_unlock(&wifi->lock);
 	awdl_neigh_run(wifi);
 	/*
 	 * A queue stopped on a full ring whose completions never came (or
@@ -6093,6 +6290,14 @@ static int awdl_show(struct seq_file *s, void *unused)
 		   wifi->awdl_parent, wifi->awdl_root);
 	if (!is_zero_ether_addr(wifi->awdl_forced))
 		seq_printf(s, "sync: parent forced to %pM\n", wifi->awdl_forced);
+	seq_printf(s, "sequence: awdl_seq=%d, 5 GHz channel %u, running %s, %u changes (last %d), %llu bytes at %u ms ago, busy for %d ms more\n",
+		   READ_ONCE(awdl_seq), wifi->awdl_ch5,
+		   awdl_seq_name(wifi->awdl_seq_mode),
+		   wifi->awdl_seq_changes, wifi->awdl_seq_ret,
+		   wifi->awdl_seq_bytes,
+		   wifi->awdl_seq_at ? jiffies_to_msecs(jiffies - wifi->awdl_seq_at) : 0,
+		   time_before(jiffies, wifi->awdl_busy_until) ?
+			   jiffies_to_msecs(wifi->awdl_busy_until - jiffies) : 0);
 	if (wifi->awdl_aw_count)
 		seq_printf(s, "aw: %u events; last: kind %u sequence %u channel %u master %pM sync %pM\n",
 			   wifi->awdl_aw_count, wifi->awdl_aw[AWDL_AW_KIND],
@@ -6245,9 +6450,11 @@ static int awdl_fw_start(struct centauri_t6050_wifi *wifi, const u8 *mac)
 	size_t caps_size = REPLY_SIZE, size = 0, tpl_len;
 	u8 tpl[4 + AWDL_TEMPLATE_SIZE], vht[AWDL_VHT_IE_SIZE];
 	u8 bssid[ETH_ALEN] = {}, country[2] = { 'U', 'S' };
+	u8 seq[AWDL_SEQUENCE_SIZE];
 	u8 *caps, *payload;
 	const char *step;
 	u16 channel = 0, length;
+	u8 mode = READ_ONCE(awdl_seq) ? AWDL_SEQ_IDLE : AWDL_SEQ_DEFAULT;
 	bool configured = false;
 	int at, ret;
 
@@ -6290,12 +6497,44 @@ static int awdl_fw_start(struct centauri_t6050_wifi *wifi, const u8 *mac)
 		memcpy(vht, awdl_own_vht, AWDL_VHT_IE_SIZE);
 	if (wifi->awdl_country[0])
 		memcpy(country, wifi->awdl_country, 2);
-	awdl_infra(wifi, bssid, &channel);
-	tpl_len = awdl_template(tpl + 4, mac, bssid, channel, country, vht);
-	size = awdl_start_payload(payload, caps, caps_size,
-				  READ_ONCE(awdl_self_metric), tpl + 4, tpl_len);
+	/*
+	 * ff04 (71 bytes from the default, whatever follows it in the reply
+	 * included) and ff12: the firmware's own, or our sequence in both
+	 * (awdl_sync_sequence()). A default ff04 not in the form the
+	 * firmware takes a sequence in keeps the firmware's own sequence.
+	 */
 	step = "start payload";
 	ret = -EIO;
+	at = awdl_caps_find(caps, caps_size, AWDL_TLV_SYNC, &length);
+	if (at < 0)
+		goto out_if;
+	memset(wifi->awdl_sync_value, 0, AWDL_SYNC_COPY);
+	memcpy(wifi->awdl_sync_value, caps + at,
+	       min_t(size_t, AWDL_SYNC_COPY, caps_size - at));
+	at = awdl_caps_find(caps, caps_size, AWDL_TLV_SEQUENCE, &length);
+	if (at < 0 || length < AWDL_SEQUENCE_SIZE)
+		goto out_if;
+	memcpy(seq, caps + at, AWDL_SEQUENCE_SIZE);
+	wifi->awdl_seq_ok = wifi->awdl_sync_value[33] == AWDL_SEQ_SLOTS - 1 &&
+			    wifi->awdl_sync_value[34] <= 1;
+	wifi->awdl_ch5 = awdl_channel_5g(wifi);
+	if (!wifi->awdl_seq_ok || !wifi->awdl_ch5)
+		mode = AWDL_SEQ_DEFAULT;
+	if (mode != AWDL_SEQ_DEFAULT) {
+		u8 slots[AWDL_SEQ_SLOTS];
+
+		awdl_seq_slots(slots, mode, wifi->awdl_ch5);
+		awdl_sync_sequence(wifi->awdl_sync_value, slots);
+		awdl_sequence(seq, slots);
+	}
+	awdl_infra(wifi, bssid, &channel);
+	/* The social channel map: 1 channel 6, 2 channel 44, 4 channel 149 */
+	tpl_len = awdl_template(tpl + 4, mac, bssid, channel, country, vht,
+				mode == AWDL_SEQ_DEFAULT ? 1 :
+				wifi->awdl_ch5 == 149 ? 1 | 4 : 1 | 2);
+	size = awdl_start_payload(payload, caps, caps_size,
+				  READ_ONCE(awdl_self_metric), tpl + 4, tpl_len,
+				  wifi->awdl_sync_value, seq);
 	if (!size)
 		goto out_if;
 	step = "start";
@@ -6319,6 +6558,14 @@ static int awdl_fw_start(struct centauri_t6050_wifi *wifi, const u8 *mac)
 	}
 	WRITE_ONCE(wifi->awdl_started, true);
 	wifi->aci_awdl_started = jiffies ?: 1;
+	/* awdl_seq: this sequence, no traffic counted yet */
+	wifi->awdl_seq_mode = mode;
+	wifi->awdl_seq_changes = 0;
+	wifi->awdl_seq_fails = 0;
+	wifi->awdl_seq_ret = 0;
+	wifi->awdl_seq_failed_at = 0;
+	wifi->awdl_seq_at = 0;
+	wifi->awdl_busy_until = jiffies;
 	/* awdl_sync: a fresh start follows no one yet */
 	wifi->awdl_sync_count = 0;
 	wifi->awdl_aw_count = 0;
@@ -6334,9 +6581,10 @@ out_if:
 	}
 	wifi->command_ifidx = ACI_IF_STATION;
 out:
-	dev_info(dev, "AWDL: start as %pM (%zu bytes, self metric %u, infra %pM channel %u): %s %d (firmware status %u)\n",
+	dev_info(dev, "AWDL: start as %pM (%zu bytes, self metric %u, infra %pM channel %u, sequence %s, 5 GHz channel %u): %s %d (firmware status %u)\n",
 		 mac, size, READ_ONCE(awdl_self_metric), bssid, channel,
-		 ret ? step : "ok", ret, ret == -EREMOTEIO ? wifi->reply_status : 0);
+		 awdl_seq_name(mode), wifi->awdl_ch5, ret ? step : "ok", ret,
+		 ret == -EREMOTEIO ? wifi->reply_status : 0);
 	kfree(payload);
 	kfree(caps);
 	return ret;
@@ -7058,6 +7306,8 @@ static ssize_t aci_write(struct file *file, const char __user *ubuf,
 				ether_addr_copy(awdl_mac, buf + 8);
 			} else if (id == 2) {
 				WRITE_ONCE(wifi->awdl_started, true);
+				/* awdl_seq: the probe chose its own ff04 */
+				wifi->awdl_seq_ok = false;
 				if (dev)
 					netif_carrier_on(dev);
 				/* awdl_sync: a fresh start follows no one yet */

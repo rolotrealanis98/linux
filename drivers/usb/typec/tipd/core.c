@@ -1718,6 +1718,43 @@ static void cd321x_macos_usbw(struct cd321x *cd321x)
 	dev_info(tps->dev, "cable attach: USBw %#x after the debounce: %d\n", mode, ret);
 }
 
+/**
+ * cd321x_restart_port - send a port controller macOS's cable detach and attach sequence
+ * @tps: the port's controller, a running SN201202x outside a debug route
+ *
+ * Register 0x50 = 00 20 + 62 zeros, SSPS 0x02, SSPS 0x00 and USBw 0x00, at once: what a replug
+ * makes macOS send, without the replug. For a liquid measurement that a rebind with a partner
+ * attached left stuck, which a replug was seen to end. A controller left detached by a failed
+ * SSPS 0x00 is set to S0 at its next attach, as after a cable's detach.
+ *
+ * Context: tps->lock held. Return: 0, -EBUSY outside the running phase or in a debug route, or
+ * the error of the first command that failed.
+ */
+int cd321x_restart_port(struct tps6598x *tps)
+{
+	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+	u8 reg50[TPS_MAX_LEN] = { 0x00, 0x20 };
+	int ret;
+
+	lockdep_assert_held(&tps->lock);
+	if (cd321x->pm.phase != CD321X_PM_RUNNING || tps->dbma_at_probe ||
+	    tipd_debugfs_dbma_held(tps))
+		return -EBUSY;
+	ret = tps6598x_block_write(tps, TIPD_REG_MACOS_DETACH, reg50, sizeof(reg50));
+	if (ret)
+		return ret;
+	ret = cd321x_switch_power_state(tps, TIPD_SSPS_MACOS_DETACHED);
+	if (ret)
+		return ret;
+	ret = cd321x_switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+	if (ret) {
+		cd321x->macos_detached = true;
+		return ret;
+	}
+	return tipd_usbw_locked(tps, 0x00);
+}
+EXPORT_SYMBOL_GPL(cd321x_restart_port);
+
 static int cd321x_connect(struct tps6598x *tps, u32 status)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);

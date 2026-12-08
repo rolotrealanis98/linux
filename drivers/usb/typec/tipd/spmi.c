@@ -520,6 +520,7 @@ static void sn201202x_ldcm_result(void *ctx, enum typec_contaminant contaminant)
 			 sn->ldcm_wait.holds);
 	sn->ldcm_wet = contaminant == TYPEC_CONTAMINANT_LIQUID;
 	sn->ldcm_wait = (struct sn201202x_ldcm_wait){};
+	sn->ldcm_restarted = false;
 }
 
 static bool sn201202x_ldcm_wet(void *ctx)
@@ -674,6 +675,30 @@ VISIBLE_IF_KUNIT unsigned int sn201202x_ldcm_overdue(void *ctx)
 }
 EXPORT_SYMBOL_IF_KUNIT(sn201202x_ldcm_overdue);
 
+/*
+ * One try per port without a result, failed or not: a controller that does not take the
+ * sequence is held mitigated at the next update, as before. A sent sequence starts the wait
+ * again as at probe, so the controller gets a whole wait and a rerun before any hold.
+ */
+static int sn201202x_ldcm_restart(void *ctx)
+{
+	struct tps6598x *tps = ctx;
+	struct sn201202x *sn = tps_to_sn(tps);
+	int ret;
+
+	if (sn->ldcm_restarted)
+		return -EALREADY;
+	sn->ldcm_restarted = true;
+	ret = cd321x_restart_port(tps);
+	dev_warn(tps->dev, "liquid detection gave no result after measuring again; port restarted (cable detach and attach sequence): %d\n",
+		 ret);
+	if (ret)
+		return ret;
+	sn->ldcm_mitigation_known = false;
+	sn->ldcm_wait = (struct sn201202x_ldcm_wait){};
+	return 0;
+}
+
 static void sn201202x_ldcm_held(void *ctx, bool mitigated)
 {
 	struct tps6598x *tps = ctx;
@@ -764,6 +789,11 @@ sn201202x_ldcm_update_state(void *ctx, const struct sn201202x_ldcm_ops *ops,
 			ret = ops->rerun(ctx);
 			return ret ?: -EINPROGRESS;
 		default:
+			ret = ops->restart(ctx);
+			if (!ret)
+				return -EINPROGRESS;
+			if (ret != -EALREADY)
+				return ret;
 			ret = ops->set_mitigation(ctx, true);
 			ops->held(ctx, !ret);
 			ops->publish(ctx, TYPEC_CONTAMINANT_UNKNOWN);
@@ -843,6 +873,7 @@ static const struct sn201202x_ldcm_ops sn201202x_ldcm_ops = {
 	.overdue = sn201202x_ldcm_overdue,
 	.held = sn201202x_ldcm_held,
 	.rerun = sn201202x_ldcm_rerun,
+	.restart = sn201202x_ldcm_restart,
 	.read_failures = sn201202x_ldcm_read_failures,
 };
 
@@ -932,6 +963,7 @@ static void sn201202x_ldcm_invalidate(struct tps6598x *tps)
 	sn->ldcm_requested = false;
 	/* Its first measurement gets whole waits, and a reset liquid result is gone */
 	sn->ldcm_wait = (struct sn201202x_ldcm_wait){};
+	sn->ldcm_restarted = false;
 	sn->ldcm_wet = false;
 	sn->ldcm_read_failures = 0;
 	sn201202x_ldcm_event(tps);

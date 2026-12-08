@@ -365,6 +365,12 @@ struct sn201202x_ldcm_ops {
 	void (*held)(void *ctx, bool mitigated);
 	/* Remove mitigation even if removed already: the controller measures again */
 	int (*rerun)(void *ctx);
+	/*
+	 * Once per port without a result, before its first hold: the controller
+	 * gets macOS's cable detach and attach sequence. 0 when sent, -EALREADY
+	 * when this episode already had its try, else the failed command's error.
+	 */
+	int (*restart)(void *ctx);
 	/* Status reads that failed in a row, the last read included */
 	unsigned int (*read_failures)(void *ctx);
 };
@@ -606,6 +612,8 @@ struct sn201202x {
 	/* A mitigation was requested since the controller's last reset */
 	bool ldcm_requested;
 	struct sn201202x_ldcm_wait ldcm_wait;
+	/* The port without a result had its restart try since the last result or reset */
+	bool ldcm_restarted;
 	/* Liquid reported since the last dry result or reset */
 	bool ldcm_wet;
 	/* Liquid-detection status reads that failed in a row */
@@ -663,6 +671,7 @@ int cd321x_sleep_events(struct tps6598x *tps, struct cd321x_sleep_state *st);
 int cd321x_wake_events(struct tps6598x *tps, u8 event[CD321X_WAKE_EVENT_LEN], u32 *status,
 		       u32 *data_status);
 void cd321x_revalidate(struct tps6598x *tps);
+int cd321x_restart_port(struct tps6598x *tps);
 int cd321x_cold_reset(struct tps6598x *tps);
 void tipd_usb_wake(struct tps6598x *tps, bool asleep);
 int tps6598x_exec_cmd_tmo(struct tps6598x *tps, const char *cmd,

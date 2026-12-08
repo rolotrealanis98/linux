@@ -698,17 +698,21 @@ enum sn201202x_ldcm_test_action {
 	LDCM_TEST_PUBLISH_LIQUID,
 	LDCM_TEST_OVERDUE,
 	LDCM_TEST_RERUN,
+	LDCM_TEST_RESTART,
 	LDCM_TEST_HELD,
 	LDCM_TEST_NOT_HELD,
 };
 
 struct sn201202x_ldcm_test {
-	enum typec_contaminant reads[2];
-	int read_rets[2];
+	enum typec_contaminant reads[3];
+	int read_rets[3];
 	int mitigation_rets[2];
 	/* Waits overrun in a row, as the wait for a first result answers */
 	unsigned int overdue;
 	int rerun_ret;
+	/* A restart is still to be had in this stuck episode, and what it returns */
+	bool restart_fresh;
+	int restart_ret;
 	/* Liquid reported since the last dry result: kept as the driver keeps it */
 	bool wet;
 	unsigned int results;
@@ -799,6 +803,17 @@ static int sn201202x_ldcm_test_rerun(void *ctx)
 	return t->rerun_ret;
 }
 
+static int sn201202x_ldcm_test_restart(void *ctx)
+{
+	struct sn201202x_ldcm_test *t = ctx;
+
+	t->actions[t->action_count++] = LDCM_TEST_RESTART;
+	if (!t->restart_fresh)
+		return -EALREADY;
+	t->restart_fresh = false;
+	return t->restart_ret;
+}
+
 static unsigned int sn201202x_ldcm_test_read_failures(void *ctx)
 {
 	struct sn201202x_ldcm_test *t = ctx;
@@ -815,6 +830,7 @@ static const struct sn201202x_ldcm_ops sn201202x_ldcm_test_ops = {
 	.overdue = sn201202x_ldcm_test_overdue,
 	.held = sn201202x_ldcm_test_held,
 	.rerun = sn201202x_ldcm_test_rerun,
+	.restart = sn201202x_ldcm_test_restart,
 	.read_failures = sn201202x_ldcm_test_read_failures,
 };
 
@@ -1103,6 +1119,7 @@ static void sn201202x_ldcm_overdue_twice_holds_test(struct kunit *test)
 	const enum sn201202x_ldcm_test_action actions[] = {
 		LDCM_TEST_READ,
 		LDCM_TEST_OVERDUE,
+		LDCM_TEST_RESTART,
 		LDCM_TEST_MITIGATE_ON,
 		LDCM_TEST_HELD,
 		LDCM_TEST_PUBLISH_UNKNOWN,
@@ -1119,6 +1136,138 @@ static void sn201202x_ldcm_overdue_twice_holds_test(struct kunit *test)
 	sn201202x_ldcm_test_actions(test, &t, actions, ARRAY_SIZE(actions));
 	KUNIT_EXPECT_EQ(test, t.read_count, 1U);
 	KUNIT_EXPECT_EQ(test, t.results, 0U);
+}
+
+/*
+ * A measurement that overran its wait twice, with no earlier result: the controller gets one
+ * restart (macOS's detach and attach power state sequence) before the port is held mitigated.
+ */
+static void sn201202x_ldcm_overdue_twice_restarts_test(struct kunit *test)
+{
+	const enum sn201202x_ldcm_test_action actions[] = {
+		LDCM_TEST_READ,
+		LDCM_TEST_OVERDUE,
+		LDCM_TEST_RESTART,
+	};
+	struct sn201202x_ldcm_test t = {
+		.reads = { TYPEC_CONTAMINANT_UNKNOWN },
+		.overdue = 2,
+		.restart_fresh = true,
+	};
+
+	KUNIT_EXPECT_EQ(test, sn201202x_ldcm_update_state(&t, &sn201202x_ldcm_test_ops,
+							  TYPEC_CONTAMINANT_UNKNOWN),
+			-EINPROGRESS);
+	sn201202x_ldcm_test_actions(test, &t, actions, ARRAY_SIZE(actions));
+}
+
+/* A dry result after the restart enables the port. */
+static void sn201202x_ldcm_restart_then_dry_test(struct kunit *test)
+{
+	const enum sn201202x_ldcm_test_action actions[] = {
+		LDCM_TEST_READ,
+		LDCM_TEST_OVERDUE,
+		LDCM_TEST_RESTART,
+		LDCM_TEST_READ,
+		LDCM_TEST_MITIGATE_OFF,
+		LDCM_TEST_READ,
+		LDCM_TEST_PUBLISH_NONE,
+	};
+	struct sn201202x_ldcm_test t = {
+		.reads = { TYPEC_CONTAMINANT_UNKNOWN, TYPEC_CONTAMINANT_NONE,
+			   TYPEC_CONTAMINANT_NONE },
+		.overdue = 2,
+		.restart_fresh = true,
+	};
+
+	KUNIT_EXPECT_EQ(test, sn201202x_ldcm_update_state(&t, &sn201202x_ldcm_test_ops,
+							  TYPEC_CONTAMINANT_UNKNOWN),
+			-EINPROGRESS);
+	KUNIT_EXPECT_EQ(test, sn201202x_ldcm_update_state(&t, &sn201202x_ldcm_test_ops,
+							  TYPEC_CONTAMINANT_UNKNOWN), 0);
+	sn201202x_ldcm_test_actions(test, &t, actions, ARRAY_SIZE(actions));
+}
+
+/* Liquid found after the restart: the port is mitigated and reported wet, never enabled. */
+static void sn201202x_ldcm_restart_then_liquid_test(struct kunit *test)
+{
+	const enum sn201202x_ldcm_test_action actions[] = {
+		LDCM_TEST_READ,
+		LDCM_TEST_OVERDUE,
+		LDCM_TEST_RESTART,
+		LDCM_TEST_READ,
+		LDCM_TEST_MITIGATE_ON,
+		LDCM_TEST_PUBLISH_LIQUID,
+	};
+	struct sn201202x_ldcm_test t = {
+		.reads = { TYPEC_CONTAMINANT_UNKNOWN, TYPEC_CONTAMINANT_LIQUID },
+		.overdue = 2,
+		.restart_fresh = true,
+	};
+
+	KUNIT_EXPECT_EQ(test, sn201202x_ldcm_update_state(&t, &sn201202x_ldcm_test_ops,
+							  TYPEC_CONTAMINANT_UNKNOWN),
+			-EINPROGRESS);
+	KUNIT_EXPECT_EQ(test, sn201202x_ldcm_update_state(&t, &sn201202x_ldcm_test_ops,
+							  TYPEC_CONTAMINANT_UNKNOWN), 0);
+	sn201202x_ldcm_test_actions(test, &t, actions, ARRAY_SIZE(actions));
+	KUNIT_EXPECT_TRUE(test, t.wet);
+}
+
+/* The episode already had its restart: the port is held mitigated, as before. */
+static void sn201202x_ldcm_restart_done_holds_test(struct kunit *test)
+{
+	const enum sn201202x_ldcm_test_action actions[] = {
+		LDCM_TEST_READ,
+		LDCM_TEST_OVERDUE,
+		LDCM_TEST_RESTART,
+		LDCM_TEST_MITIGATE_ON,
+		LDCM_TEST_HELD,
+		LDCM_TEST_PUBLISH_UNKNOWN,
+	};
+	struct sn201202x_ldcm_test t = {
+		.reads = { TYPEC_CONTAMINANT_UNKNOWN },
+		.overdue = 2,
+	};
+
+	KUNIT_EXPECT_EQ(test, sn201202x_ldcm_update_state(&t, &sn201202x_ldcm_test_ops,
+							  TYPEC_CONTAMINANT_UNKNOWN),
+			-EAGAIN);
+	sn201202x_ldcm_test_actions(test, &t, actions, ARRAY_SIZE(actions));
+}
+
+/*
+ * A restart that failed returns its error, with no hold at that update; it had its one try, so
+ * the next update holds the port mitigated.
+ */
+static void sn201202x_ldcm_restart_failure_holds_next_test(struct kunit *test)
+{
+	const enum sn201202x_ldcm_test_action actions[] = {
+		LDCM_TEST_READ,
+		LDCM_TEST_OVERDUE,
+		LDCM_TEST_RESTART,
+		LDCM_TEST_READ,
+		LDCM_TEST_OVERDUE,
+		LDCM_TEST_RESTART,
+		LDCM_TEST_MITIGATE_ON,
+		LDCM_TEST_HELD,
+		LDCM_TEST_PUBLISH_UNKNOWN,
+	};
+	struct sn201202x_ldcm_test t = {
+		.reads = { TYPEC_CONTAMINANT_UNKNOWN, TYPEC_CONTAMINANT_UNKNOWN },
+		.overdue = 2,
+		.restart_fresh = true,
+		.restart_ret = -EIO,
+	};
+
+	KUNIT_EXPECT_EQ(test, sn201202x_ldcm_update_state(&t, &sn201202x_ldcm_test_ops,
+							  TYPEC_CONTAMINANT_UNKNOWN),
+			-EIO);
+	KUNIT_EXPECT_EQ(test, t.mitigation_count, 0U);
+	KUNIT_EXPECT_EQ(test, sn201202x_ldcm_update_state(&t, &sn201202x_ldcm_test_ops,
+							  TYPEC_CONTAMINANT_UNKNOWN),
+			-EAGAIN);
+	sn201202x_ldcm_test_actions(test, &t, actions, ARRAY_SIZE(actions));
 }
 
 /* A dry result read during a hold enables the port, as any dry result. */
@@ -1167,6 +1316,7 @@ static void sn201202x_ldcm_overdue_mitigation_failure_test(struct kunit *test)
 	const enum sn201202x_ldcm_test_action actions[] = {
 		LDCM_TEST_READ,
 		LDCM_TEST_OVERDUE,
+		LDCM_TEST_RESTART,
 		LDCM_TEST_MITIGATE_ON,
 		LDCM_TEST_NOT_HELD,
 		LDCM_TEST_PUBLISH_UNKNOWN,
@@ -1508,6 +1658,11 @@ static int sn201202x_ldcm_sim_rerun(void *ctx)
 	return 0;
 }
 
+static int sn201202x_ldcm_sim_restart(void *ctx)
+{
+	return -EALREADY;
+}
+
 static unsigned int sn201202x_ldcm_sim_read_failures(void *ctx)
 {
 	return 0;
@@ -1522,6 +1677,7 @@ static const struct sn201202x_ldcm_ops sn201202x_ldcm_sim_ops = {
 	.overdue = sn201202x_ldcm_sim_overdue,
 	.held = sn201202x_ldcm_sim_held,
 	.rerun = sn201202x_ldcm_sim_rerun,
+	.restart = sn201202x_ldcm_sim_restart,
 	.read_failures = sn201202x_ldcm_sim_read_failures,
 };
 
@@ -2224,6 +2380,11 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_ldcm_overdue_once_test),
 	KUNIT_CASE(sn201202x_ldcm_overdue_once_rerun_failure_test),
 	KUNIT_CASE(sn201202x_ldcm_overdue_twice_holds_test),
+	KUNIT_CASE(sn201202x_ldcm_overdue_twice_restarts_test),
+	KUNIT_CASE(sn201202x_ldcm_restart_then_dry_test),
+	KUNIT_CASE(sn201202x_ldcm_restart_then_liquid_test),
+	KUNIT_CASE(sn201202x_ldcm_restart_done_holds_test),
+	KUNIT_CASE(sn201202x_ldcm_restart_failure_holds_next_test),
 	KUNIT_CASE(sn201202x_ldcm_hold_dry_test),
 	KUNIT_CASE(sn201202x_ldcm_hold_liquid_test),
 	KUNIT_CASE(sn201202x_ldcm_overdue_mitigation_failure_test),

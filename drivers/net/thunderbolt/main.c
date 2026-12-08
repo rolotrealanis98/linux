@@ -933,6 +933,19 @@ static void tbnet_disconnect_work(struct work_struct *work)
 	struct tbnet *net = container_of(work, typeof(*net), disconnect_work);
 
 	tbnet_tear_down(net, false);
+
+	/*
+	 * The remote host logged out. macOS answers a logout of ours (the
+	 * interface going down, the driver unbinding) with a logout of its
+	 * own some seconds later, when this end may already be logging in
+	 * again, and then waits for a login from us: it does not send one.
+	 * Log in again after the usual delay while the interface is up. A
+	 * remote host that really went away does not answer, and its own
+	 * login request when it is back is answered as before.
+	 */
+	if (netif_running(net->dev))
+		queue_delayed_work(system_long_wq, &net->login_work,
+				   msecs_to_jiffies(TBNET_LOGIN_DELAY));
 }
 
 static bool tbnet_check_frame(struct tbnet *net, const struct tbnet_frame *tf,
@@ -1744,6 +1757,9 @@ static int tbnet_suspend(struct device *dev)
 	tb_unregister_protocol_handler(&net->handler);
 	/* A login request may have arrived before the handler went away */
 	cancel_work_sync(&net->login_rx_work);
+	/* So may a logout, whose work starts a new login */
+	cancel_work_sync(&net->disconnect_work);
+	cancel_delayed_work_sync(&net->login_work);
 	return 0;
 }
 

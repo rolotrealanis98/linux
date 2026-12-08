@@ -41,8 +41,8 @@
 #define SN201202X_LDCM_STATE_IDLE	0
 #define SN201202X_LDCM_RESULT		GENMASK(5, 4)
 
-static int sn201202x_select_reg(struct spmi_device *sdev, u8 reg,
-				unsigned int timeout_us)
+static int sn201202x_select_once(struct spmi_device *sdev, u8 reg,
+				 unsigned int timeout_us)
 {
 	int err;
 	u8 val;
@@ -103,9 +103,96 @@ static int sn201202x_select_reg(struct spmi_device *sdev, u8 reg,
 	return -EIO;
 }
 
+/**
+ * sn201202x_select_recover - Select a register, waking a controller that does not confirm it
+ * @ops: The selection, wakeup and sleep of the controller
+ * @ctx: Their context
+ * @reg: The register
+ * @atomic: In the busy-wait of suspend-to-idle, which neither sleeps nor sends commands
+ * @how: Set to how the selection was confirmed, if it was
+ *
+ * After an SPMI frame failed its parity check at an attach (J716s, right port, 2026-12-08), a
+ * controller confirmed no register selection but the last one it had taken, so every event read
+ * failed and the setup recovery, which reads registers too, could not restore it. Rebinding the
+ * driver, which sends SLEEP and then WAKEUP, revived it. A selection that is not confirmed is
+ * therefore sent again after a WAKEUP, and then after a SLEEP and a WAKEUP, before it is given up.
+ * A wakeup or sleep command that fails does not stop the next selection.
+ *
+ * Return: 0 once confirmed, -ETIMEDOUT if never, or the error of a selection that failed otherwise.
+ */
+VISIBLE_IF_KUNIT int sn201202x_select_recover(const struct sn201202x_select_ops *ops, void *ctx,
+					      u8 reg, bool atomic,
+					      enum sn201202x_select_recovery *how)
+{
+	int ret;
+
+	*how = SN201202X_SELECTED;
+	ret = ops->select(ctx, reg);
+	if (ret != -ETIMEDOUT || atomic)
+		return ret;
+
+	*how = SN201202X_SELECTED_AFTER_WAKE;
+	ops->wake(ctx);
+	ret = ops->select(ctx, reg);
+	if (ret != -ETIMEDOUT)
+		return ret;
+
+	*how = SN201202X_SELECTED_AFTER_SLEEP_WAKE;
+	ops->sleep(ctx);
+	ops->wake(ctx);
+	return ops->select(ctx, reg);
+}
+EXPORT_SYMBOL_IF_KUNIT(sn201202x_select_recover);
+
+static int sn201202x_wake(struct sn201202x *sn);
+
+static int sn201202x_select_op(void *ctx, u8 reg)
+{
+	return sn201202x_select_once(ctx, reg, SN201202X_SELECT_TIMEOUT_US);
+}
+
+static int sn201202x_wake_op(void *ctx)
+{
+	struct tps6598x *tps = spmi_device_get_drvdata(ctx);
+
+	return sn201202x_wake(tps_to_sn(tps));
+}
+
+static int sn201202x_sleep_op(void *ctx)
+{
+	return spmi_command_sleep(ctx);
+}
+
+static const struct sn201202x_select_ops sn201202x_select_ops = {
+	.select = sn201202x_select_op,
+	.wake = sn201202x_wake_op,
+	.sleep = sn201202x_sleep_op,
+};
+
 static int regmap_sn201202x_select_reg(struct spmi_device *sdev, u8 reg)
 {
-	return sn201202x_select_reg(sdev, reg, SN201202X_SELECT_TIMEOUT_US);
+	struct tps6598x *tps = spmi_device_get_drvdata(sdev);
+	struct sn201202x *sn = tps_to_sn(tps);
+	enum sn201202x_select_recovery how;
+	bool recover;
+	int ret;
+
+	recover = !sn->atomic &&
+		  (!sn->select_backoff || time_after_eq(jiffies, sn->select_retry_at));
+	ret = sn201202x_select_recover(&sn201202x_select_ops, sdev, reg, !recover, &how);
+	if (!ret)
+		sn->select_backoff = false;
+	if (ret == -ETIMEDOUT && recover) {
+		sn->select_backoff = true;
+		sn->select_retry_at = jiffies + HZ;
+		dev_err_ratelimited(tps->dev,
+				    "register %#x not selected, even after a sleep and wakeup\n",
+				    reg);
+	} else if (!ret && how != SN201202X_SELECTED)
+		dev_warn_ratelimited(tps->dev, "register %#x selected only after a %s\n", reg,
+				     how == SN201202X_SELECTED_AFTER_WAKE ? "wakeup" :
+									    "sleep and wakeup");
+	return ret;
 }
 
 static int __regmap_sn201202x_read(void *context,
@@ -918,8 +1005,8 @@ static int sn201202x_wake_poll(struct sn201202x *sn, bool poll)
 			if (ret)
 				return ret;
 		}
-		ret = sn201202x_select_reg(sn->sdev, TPS_REG_MODE,
-					   SN201202X_WAKE_SELECT_TIMEOUT_US);
+		ret = sn201202x_select_once(sn->sdev, TPS_REG_MODE,
+					    SN201202X_WAKE_SELECT_TIMEOUT_US);
 		if (ret == -ETIMEDOUT) {
 			budget_ms -= SN201202X_WAKE_SELECT_TIMEOUT_US / 1000;
 			continue;

@@ -326,7 +326,11 @@ static void sn201202x_unconfirmed_sleep_failed_wakeup_test(struct kunit *test)
 	t->wakeup_error = -EIO;
 	/* The suspend error is reported, not the one from the rollback. */
 	KUNIT_EXPECT_EQ(test, sn201202x_suspend(t->dev), -ETIMEDOUT);
-	KUNIT_EXPECT_EQ(test, t->wakeups, 1U);
+	/*
+	 * The rollback's wakeup, then one selection recovery (a wakeup, a sleep and a
+	 * wakeup) for the resume's first register access; none for the ones after it.
+	 */
+	KUNIT_EXPECT_EQ(test, t->wakeups, 3U);
 	KUNIT_EXPECT_TRUE(test, sn201202x_test_irq_enabled(t));
 	KUNIT_EXPECT_EQ(test, atomic_read(&t->dev->power.usage_count), 0);
 }
@@ -2032,6 +2036,171 @@ static void sn201202x_select_irq_test(struct kunit *test)
 #endif
 }
 
+/*
+ * A controller that stops confirming register selections (after an SPMI parity error at an
+ * attach, on the J716s's right port) is woken, then put to sleep and woken, before a selection
+ * is given up. The fake records the calls: 's' select, 'w' wake, 'z' sleep.
+ */
+struct sn201202x_select_fake {
+	const int *results;
+	unsigned int nresults;
+	unsigned int selects;
+	int wake_ret;
+	char calls[16];
+	unsigned int ncalls;
+};
+
+static void sn201202x_select_fake_log(struct sn201202x_select_fake *f, char c)
+{
+	if (f->ncalls < sizeof(f->calls) - 1)
+		f->calls[f->ncalls++] = c;
+}
+
+static int sn201202x_select_fake_select(void *ctx, u8 reg)
+{
+	struct sn201202x_select_fake *f = ctx;
+	unsigned int i = f->selects++;
+
+	sn201202x_select_fake_log(f, 's');
+	return f->results[min(i, f->nresults - 1)];
+}
+
+static int sn201202x_select_fake_wake(void *ctx)
+{
+	struct sn201202x_select_fake *f = ctx;
+
+	sn201202x_select_fake_log(f, 'w');
+	return f->wake_ret;
+}
+
+static int sn201202x_select_fake_sleep(void *ctx)
+{
+	sn201202x_select_fake_log(ctx, 'z');
+	return 0;
+}
+
+static const struct sn201202x_select_ops sn201202x_select_fake_ops = {
+	.select = sn201202x_select_fake_select,
+	.wake = sn201202x_select_fake_wake,
+	.sleep = sn201202x_select_fake_sleep,
+};
+
+static int sn201202x_select_fake_run(struct sn201202x_select_fake *f, const int *results,
+				     unsigned int n, bool atomic,
+				     enum sn201202x_select_recovery *how)
+{
+	f->results = results;
+	f->nresults = n;
+	return sn201202x_select_recover(&sn201202x_select_fake_ops, f, 0x14, atomic, how);
+}
+
+static void sn201202x_select_recover_confirmed_test(struct kunit *test)
+{
+	static const int r[] = { 0 };
+	struct sn201202x_select_fake f = {};
+	enum sn201202x_select_recovery how = -1;
+
+	KUNIT_EXPECT_EQ(test, sn201202x_select_fake_run(&f, r, ARRAY_SIZE(r), false, &how), 0);
+	KUNIT_EXPECT_STREQ(test, f.calls, "s");
+	KUNIT_EXPECT_EQ(test, how, SN201202X_SELECTED);
+}
+
+static void sn201202x_select_recover_bus_error_test(struct kunit *test)
+{
+	static const int r[] = { -EIO, 0 };
+	struct sn201202x_select_fake f = {};
+	enum sn201202x_select_recovery how;
+
+	KUNIT_EXPECT_EQ(test, sn201202x_select_fake_run(&f, r, ARRAY_SIZE(r), false, &how), -EIO);
+	KUNIT_EXPECT_STREQ(test, f.calls, "s");
+}
+
+static void sn201202x_select_recover_after_wake_test(struct kunit *test)
+{
+	static const int r[] = { -ETIMEDOUT, 0 };
+	struct sn201202x_select_fake f = {};
+	enum sn201202x_select_recovery how = -1;
+
+	KUNIT_EXPECT_EQ(test, sn201202x_select_fake_run(&f, r, ARRAY_SIZE(r), false, &how), 0);
+	KUNIT_EXPECT_STREQ(test, f.calls, "sws");
+	KUNIT_EXPECT_EQ(test, how, SN201202X_SELECTED_AFTER_WAKE);
+}
+
+static void sn201202x_select_recover_after_sleep_test(struct kunit *test)
+{
+	static const int r[] = { -ETIMEDOUT, -ETIMEDOUT, 0 };
+	struct sn201202x_select_fake f = {};
+	enum sn201202x_select_recovery how = -1;
+
+	KUNIT_EXPECT_EQ(test, sn201202x_select_fake_run(&f, r, ARRAY_SIZE(r), false, &how), 0);
+	KUNIT_EXPECT_STREQ(test, f.calls, "swszws");
+	KUNIT_EXPECT_EQ(test, how, SN201202X_SELECTED_AFTER_SLEEP_WAKE);
+}
+
+static void sn201202x_select_recover_gives_up_test(struct kunit *test)
+{
+	static const int r[] = { -ETIMEDOUT };
+	struct sn201202x_select_fake f = {};
+	enum sn201202x_select_recovery how;
+
+	KUNIT_EXPECT_EQ(test, sn201202x_select_fake_run(&f, r, ARRAY_SIZE(r), false, &how),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_STREQ(test, f.calls, "swszws");
+	KUNIT_EXPECT_EQ(test, f.selects, 3U);
+}
+
+static void sn201202x_select_recover_atomic_test(struct kunit *test)
+{
+	static const int r[] = { -ETIMEDOUT, 0 };
+	struct sn201202x_select_fake f = {};
+	enum sn201202x_select_recovery how;
+
+	KUNIT_EXPECT_EQ(test, sn201202x_select_fake_run(&f, r, ARRAY_SIZE(r), true, &how),
+			-ETIMEDOUT);
+	KUNIT_EXPECT_STREQ(test, f.calls, "s");
+}
+
+static void sn201202x_select_recover_wake_fails_test(struct kunit *test)
+{
+	static const int r[] = { -ETIMEDOUT, 0 };
+	struct sn201202x_select_fake f = { .wake_ret = -EIO };
+	enum sn201202x_select_recovery how = -1;
+
+	KUNIT_EXPECT_EQ(test, sn201202x_select_fake_run(&f, r, ARRAY_SIZE(r), false, &how), 0);
+	KUNIT_EXPECT_STREQ(test, f.calls, "sws");
+	KUNIT_EXPECT_EQ(test, how, SN201202X_SELECTED_AFTER_WAKE);
+}
+
+/* A controller put to sleep behind the driver's back is woken by the next register access. */
+static void sn201202x_unconfirmed_select_wakes_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_port(test);
+
+	t->asleep = true;
+	KUNIT_EXPECT_EQ(test, sn201202x_test_access(t), 0);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 1U);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 0U);
+	KUNIT_EXPECT_FALSE(test, t->asleep);
+}
+
+/*
+ * One that cannot be woken costs one recovery (a wakeup, then a sleep and a wakeup); the
+ * accesses right after it fail at their first selection, as before.
+ */
+static void sn201202x_dead_select_recovery_bounded_test(struct kunit *test)
+{
+	struct sn201202x_test *t = sn201202x_test_port(test);
+
+	t->asleep = true;
+	t->wakeup_error = -EIO;
+	KUNIT_EXPECT_EQ(test, sn201202x_test_access(t), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 2U);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 1U);
+	KUNIT_EXPECT_EQ(test, sn201202x_test_access(t), -ETIMEDOUT);
+	KUNIT_EXPECT_EQ(test, t->wakeups, 2U);
+	KUNIT_EXPECT_EQ(test, t->sleeps, 1U);
+}
+
 static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_cycle_test),
 	KUNIT_CASE(sn201202x_failed_wakeup_test),
@@ -2089,6 +2258,15 @@ static struct kunit_case sn201202x_pm_cases[] = {
 	KUNIT_CASE(sn201202x_sleep_from_idle_failed_wakeup_test),
 	KUNIT_CASE(sn201202x_watched_sleep_from_idle_test),
 	KUNIT_CASE(sn201202x_select_irq_test),
+	KUNIT_CASE(sn201202x_select_recover_confirmed_test),
+	KUNIT_CASE(sn201202x_select_recover_bus_error_test),
+	KUNIT_CASE(sn201202x_select_recover_after_wake_test),
+	KUNIT_CASE(sn201202x_select_recover_after_sleep_test),
+	KUNIT_CASE(sn201202x_select_recover_gives_up_test),
+	KUNIT_CASE(sn201202x_select_recover_atomic_test),
+	KUNIT_CASE(sn201202x_select_recover_wake_fails_test),
+	KUNIT_CASE(sn201202x_unconfirmed_select_wakes_test),
+	KUNIT_CASE(sn201202x_dead_select_recovery_bounded_test),
 	{}
 };
 

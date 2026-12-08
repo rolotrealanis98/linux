@@ -589,6 +589,12 @@ struct sn201202x {
 	bool sleep_watch;
 	/* Busy-wait: in suspend-to-idle a sleeping wait outlasts the timers */
 	bool atomic;
+	/*
+	 * A selection's wakeup recovery failed: until select_retry_at, selections are not
+	 * recovered again, so a dead controller costs one selection timeout per access.
+	 */
+	bool select_backoff;
+	unsigned long select_retry_at;
 	/* Failed tries to sleep while idle since it last slept, gave up or was accessed */
 	unsigned int sleep_tries;
 	struct delayed_work ldcm_work;
@@ -683,10 +689,24 @@ static inline void tipd_debugfs_unregister(struct tps6598x *tps) { }
 static inline void tipd_debugfs_exit(void) { }
 #endif
 
+struct sn201202x_select_ops {
+	/* One selection: 0, -ETIMEDOUT if the controller did not confirm it, or another error */
+	int (*select)(void *ctx, u8 reg);
+	int (*wake)(void *ctx);
+	int (*sleep)(void *ctx);
+};
+enum sn201202x_select_recovery {
+	SN201202X_SELECTED,
+	SN201202X_SELECTED_AFTER_WAKE,
+	SN201202X_SELECTED_AFTER_SLEEP_WAKE,
+};
+
 #if IS_ENABLED(CONFIG_KUNIT)
 struct device_node;
 int tipd_board_lock_key(const char *compatible, u8 key[4]);
 int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
+int sn201202x_select_recover(const struct sn201202x_select_ops *ops, void *ctx, u8 reg,
+			     bool atomic, enum sn201202x_select_recovery *how);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);
 void cd321x_init_work(struct cd321x *cd321x);

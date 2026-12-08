@@ -557,6 +557,8 @@ struct cd321x {
 	bool macos_usbw_due;
 	/* ... and the controller is in macOS's no-partner state 0x02 since a detach */
 	bool macos_detached;
+	/* The attach's SSPS 0x00 failed: the USBw is due again once the controller is set up */
+	bool macos_attach_failed;
 	/* The first running update already checked for a missing partner. */
 	bool macos_boot_detach_done;
 	/* A poll asked for a read for a plug state not applied, and which state */
@@ -708,6 +710,7 @@ int sn201202x_select_irq_get(struct device_node *np, bool *select_polled);
 int sn201202x_select_recover(const struct sn201202x_select_ops *ops, void *ctx, u8 reg,
 			     bool atomic, enum sn201202x_select_recovery *how);
 void cd321x_mux_failed(struct cd321x *cd321x, const char *what, int ret, bool held);
+int cd321x_check_setup(struct cd321x *cd321x, u64 event);
 void cd321x_mux_gave_up(struct cd321x *cd321x, unsigned int retries, unsigned int held_ms);
 void cd321x_init_work(struct cd321x *cd321x);
 int cd321x_init_mux(struct cd321x *cd321x);

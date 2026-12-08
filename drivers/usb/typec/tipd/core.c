@@ -1686,6 +1686,7 @@ static void cd321x_macos_cable(struct cd321x *cd321x, bool attached)
 	ret = cd321x_switch_power_state(tps, state);
 	cd321x->macos_detached = !attached;
 	cd321x->macos_usbw_due = attached;
+	cd321x->macos_attach_failed = attached && ret;
 	dev_info(tps->dev, "cable %s: SSPS %#x: %d\n", attached ? "attach" : "detach", state, ret);
 }
 
@@ -1839,7 +1840,7 @@ EXPORT_SYMBOL_GPL(cd321x_revalidate);
  * provider to validate the resumed session. Preserve a healthy connection;
  * only a real cable change or a failed read/apply requests forced recovery.
  */
-static int cd321x_check_setup(struct cd321x *cd321x, u64 event);
+VISIBLE_IF_KUNIT int cd321x_check_setup(struct cd321x *cd321x, u64 event);
 
 static void cd321x_resume_work(struct work_struct *work)
 {
@@ -2222,7 +2223,7 @@ static const struct cd321x_setup_ops cd321x_setup_ops = {
 };
 
 /* Restore a reset controller even if the sole reset IRQ has been cleared. */
-static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
+VISIBLE_IF_KUNIT int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 {
 	struct tps6598x *tps = &cd321x->tps;
 	int ret;
@@ -2239,6 +2240,15 @@ static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 	 */
 	if (ret && tps->contaminant_ops)
 		tps->contaminant_ops->invalidate(tps);
+	/*
+	 * macOS's attach sequence failed (an SPMI parity error on its SSPS 0x00 left the
+	 * controller unreachable, J716s): the setup just done put it in S0, so its USBw is due
+	 * at the next update, as after an attach that went through.
+	 */
+	if (ret >= 0 && cd321x->macos_attach_failed) {
+		cd321x->macos_attach_failed = false;
+		cd321x->macos_usbw_due = true;
+	}
 	if (cd321x->pm.phase == CD321X_PM_PREPARED ||
 	    cd321x->pm.phase == CD321X_PM_INITIALIZING)
 		return 0;
@@ -2264,6 +2274,7 @@ static int cd321x_check_setup(struct cd321x *cd321x, u64 event)
 	mod_delayed_work(system_freezable_wq, &cd321x->resume_work, 0);
 	return 0;
 }
+EXPORT_SYMBOL_IF_KUNIT(cd321x_check_setup);
 
 /**
  * cd321x_sleep_events - Acknowledge the events of a controller in system sleep

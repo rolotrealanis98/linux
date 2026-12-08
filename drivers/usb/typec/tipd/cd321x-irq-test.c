@@ -33,6 +33,7 @@ struct cd321x_test_ctrl {
 	unsigned int failing_clear_writes;
 	unsigned int failing_status_reads;
 	unsigned int failing_identity_reads;
+	unsigned int failing_power_state_reads;
 	u32 status;
 	u16 pwr_status;
 	struct usb_pd_identity identity;
@@ -98,6 +99,10 @@ static int cd321x_test_read(void *context, const void *reg, size_t reg_size,
 		memcpy(val, ctrl->cmd1, min(val_size, sizeof(ctrl->cmd1)));
 		break;
 	case TEST_REG_SYSTEM_POWER_STATE:
+		if (ctrl->failing_power_state_reads) {
+			ctrl->failing_power_state_reads--;
+			return -ETIMEDOUT;
+		}
 		memcpy(val, &ctrl->power_state, 1);
 		break;
 	case TEST_REG_INT_MASK1:
@@ -708,6 +713,50 @@ static void cd321x_cold_reset_after_setup_gave_up_test(struct kunit *test)
 	cd321x_test_expect_set_up(test, t);
 }
 
+/* Runs a setup the next event or resume would, without letting its resume work run after it */
+static int cd321x_test_check_setup(struct cd321x_test *t)
+{
+	int ret;
+
+	scoped_guard(mutex, &t->cd.tps.lock)
+		ret = cd321x_check_setup(&t->cd, 0);
+	cancel_delayed_work_sync(&t->cd.resume_work);
+	return ret;
+}
+
+/*
+ * macOS's attach sequence failed (its SSPS 0x00 hit an SPMI parity error, J716s): once the
+ * controller is set up again, its USBw is due at the next update, as after a good attach.
+ */
+static void cd321x_setup_rearms_failed_macos_attach_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->ctrl.power_state = 2;
+	t->cd.macos_attach_failed = true;
+	t->cd.pm.setup_pending = true;
+	t->cd.pm.setup_attempts_left = CD321X_RESUME_ATTEMPTS;
+	KUNIT_EXPECT_EQ(test, cd321x_test_check_setup(t), 0);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, 0);
+	KUNIT_EXPECT_TRUE(test, t->cd.macos_usbw_due);
+	KUNIT_EXPECT_FALSE(test, t->cd.macos_attach_failed);
+}
+
+/* A setup that fails leaves the failed attach for the next one. */
+static void cd321x_setup_failed_keeps_macos_attach_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->ctrl.power_state = 2;
+	t->ctrl.failing_power_state_reads = 1;
+	t->cd.macos_attach_failed = true;
+	t->cd.pm.setup_pending = true;
+	t->cd.pm.setup_attempts_left = CD321X_RESUME_ATTEMPTS;
+	KUNIT_EXPECT_LT(test, cd321x_test_check_setup(t), 0);
+	KUNIT_EXPECT_TRUE(test, t->cd.macos_attach_failed);
+	KUNIT_EXPECT_FALSE(test, t->cd.macos_usbw_due);
+}
+
 /* A controller that does not come back in time is still set up, once it answers. */
 static void cd321x_cold_reset_late_test(struct kunit *test)
 {
@@ -795,6 +844,8 @@ static struct kunit_case cd321x_irq_cases[] = {
 	KUNIT_CASE_SLOW(cd321x_cold_reset_test),
 	KUNIT_CASE_SLOW(cd321x_cold_reset_after_setup_gave_up_test),
 	KUNIT_CASE_SLOW(cd321x_cold_reset_late_test),
+	KUNIT_CASE_SLOW(cd321x_setup_rearms_failed_macos_attach_test),
+	KUNIT_CASE_SLOW(cd321x_setup_failed_keeps_macos_attach_test),
 	KUNIT_CASE_SLOW(cd321x_cold_reset_refused_test),
 	{}
 };

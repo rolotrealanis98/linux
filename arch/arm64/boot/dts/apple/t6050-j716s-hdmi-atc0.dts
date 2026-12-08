@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * MacBook Pro (16-inch, M5 Pro, 2026) as t6050-j716s-hdmi.dts, with the left-back port (ATC0) a
+ * USB and USB4/Thunderbolt host port, as the other two, instead of the USB tether gadget.
+ *
+ * Copyright The Asahi Linux Contributors
+ */
+
+#define T6050_J716S_ATC0_HOST
+#include "t6050-j716s-hdmi.dts"
+
+/* The AOP GPIOs of t6050-j716s-hdmi.dtsi, with ATC0's router LSTX pin (77) exposed too */
+&pinctrl_aop {
+	gpio-reserved-ranges = <0 14>, <15 62>, <78 1>, <80 1>, <82 3>;
+};

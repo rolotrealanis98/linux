@@ -301,8 +301,8 @@
 
 /*
  * Type-C, from the ADT:
- *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c (the tether, as on the daily; main's
- *                                                   tree makes it a host port)
+ *   ATC0 usb-drd0 left-back  hpm0 nub-spmi-a0 0x0c (the USB tether here; a host port in
+ *                                                   t6050-j716s-hdmi-atc0.dts)
  *   ATC1 usb-drd1 left-front hpm1 nub-spmi-a0 0x0a
  *   ATC2 usb-drd2 right      hpm2 nub-spmi-a1 0x0c
  *   MagSafe                  hpm5 nub-spmi-a0 0x08 (not a USB-C connector)
@@ -714,8 +714,32 @@
  */
 #include "t6050-atc0.dtsi"
 
+
 /* External displays, on the left-front and right ports */
 #include "t6050-j714s-display.dtsi"
+
+#ifdef T6050_J716S_ATC0_HOST
+/*
+ * The left-back port as a host port (t6050-j716s-hdmi-atc0.dts): USB, the PD controller, the
+ * USB4/Thunderbolt router and its tunnels, as the other two ports. Its CIO80 RX_TOP tunables
+ * leave the field at 0, as ATC1's and ATC2's on this board. It is the boot loader's USB2 gadget
+ * port, so a connection up at boot keeps the boot chain's USB2 repeater state: it is
+ * renegotiated, best effort (the DT's key), and its controller keeps the port if that fails.
+ * The key is the board number reversed, as the right port's controller takes it. After the
+ * display file, which disables ATC0's crossbar and DP clock gates for the tether.
+ */
+#include "t6050-atc0-enable.dtsi"
+
+&atc0_phy {
+	apple,tunable-lane0-rx-top-cio = <0x35c 0xe00 0x0>;
+	apple,tunable-lane1-rx-top-cio = <0x35c 0xe00 0x0>;
+};
+
+&hpm0 {
+	apple,reset-inherited-usb2-connection;
+	apple,debug-lock-key = "617J";
+};
+#endif
 
 /* The Neural Engine, started only after the boot loader's preload hand-off */
 #include "t6050-j714s-ane.dtsi"
@@ -1183,6 +1207,7 @@
 	status = "okay";
 };
 
+#ifndef T6050_J716S_ATC0_HOST
 /*
  * ATC0 (left-back, the MagSafe side; ADT usb-drd0, hpm0 "left-back") carries the
  * USB tether: a device-mode controller on the PHY state the boot loader's USB
@@ -1222,6 +1247,7 @@
 	snps,dis_enblslpm_quirk;
 	status = "okay";
 };
+#endif
 
 /*
  * The watchdog stays on WD1 here. WD1's RESET_EN resets this machine (measured on the J716s:

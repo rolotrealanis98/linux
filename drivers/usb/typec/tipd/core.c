@@ -1724,8 +1724,8 @@ static void cd321x_macos_usbw(struct cd321x *cd321x)
  *
  * Register 0x50 = 00 20 + 62 zeros, SSPS 0x02, SSPS 0x00 and USBw 0x00, at once: what a replug
  * makes macOS send, without the replug. For a liquid measurement that a rebind with a partner
- * attached left stuck, which a replug was seen to end. A controller left detached by a failed
- * SSPS 0x00 is set to S0 at its next attach, as after a cable's detach.
+ * attached left stuck, which a replug was seen to end. After a failed SSPS the controller is
+ * sent S0 once more; one that fails that too is left to the setup that restores it.
  *
  * Context: tps->lock held. Return: 0, -EBUSY outside the running phase or in a debug route, or
  * the error of the first command that failed.
@@ -1744,11 +1744,19 @@ int cd321x_restart_port(struct tps6598x *tps)
 	if (ret)
 		return ret;
 	ret = cd321x_switch_power_state(tps, TIPD_SSPS_MACOS_DETACHED);
-	if (ret)
-		return ret;
-	ret = cd321x_switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+	if (!ret)
+		ret = cd321x_switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
 	if (ret) {
-		cd321x->macos_detached = true;
+		/*
+		 * Whichever SSPS failed, the controller may now be detached (0x02) with nothing
+		 * to bring it back but a plug change, which the port held for an unknown liquid
+		 * state may not see: send S0 once more. If that fails too, the controller is
+		 * not answering; the setup that restores it sets S0, and sends the USBw.
+		 */
+		if (cd321x_switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0)) {
+			cd321x->macos_detached = true;
+			cd321x->macos_attach_failed = true;
+		}
 		return ret;
 	}
 	return tipd_usbw_locked(tps, 0x00);

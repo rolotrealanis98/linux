@@ -47,6 +47,11 @@ struct cd321x_test_ctrl {
 	/* What the command ends with instead of a reset */
 	u8 reset_task;
 	bool cmd1_write_fails;
+	/* SSPS commands seen, and which of them (bit n: the nth) fail */
+	unsigned int ssps_count;
+	u32 ssps_fail_mask;
+	/* ... and which take effect but still report a failure */
+	u32 ssps_applied_fail_mask;
 	bool mode_read_fails;
 	u8 data1;
 	/* DATA1 as read */
@@ -169,6 +174,16 @@ static int cd321x_test_write(void *context, const void *data, size_t count)
 	case TEST_REG_CMD1:
 		if (ctrl->cmd1_write_fails)
 			return -EIO;
+		if (!memcmp(buf + 1, "SSPS", 4)) {
+			u32 bit = BIT(ctrl->ssps_count++);
+
+			if (ctrl->ssps_fail_mask & bit)
+				return -EIO;
+			if (ctrl->ssps_applied_fail_mask & bit) {
+				cd321x_test_command(ctrl, buf + 1);
+				return -EIO;
+			}
+		}
 		cd321x_test_command(ctrl, buf + 1);
 		break;
 	}
@@ -820,7 +835,59 @@ static void cd321x_cold_reset_refused_test(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, delayed_work_pending(&t->cd.resume_work));
 }
 
+static int cd321x_test_restart(struct cd321x_test *t)
+{
+	guard(mutex)(&t->cd.tps.lock);
+	return cd321x_restart_port(&t->cd.tps);
+}
+
+/*
+ * The restart's detach (SSPS 0x02) reports a failure after the controller took it: the
+ * controller is put back in S0, not left detached.
+ */
+static void cd321x_restart_detach_fails_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->ctrl.ssps_count = 0;
+	t->ctrl.ssps_applied_fail_mask = BIT(0);
+	KUNIT_EXPECT_NE(test, cd321x_test_restart(t), 0);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, 0);
+	KUNIT_EXPECT_FALSE(test, t->cd.macos_detached);
+}
+
+/* The restart's attach (SSPS 0x00) fails once: sent again, the controller ends in S0. */
+static void cd321x_restart_attach_fails_once_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->ctrl.ssps_count = 0;
+	t->ctrl.ssps_fail_mask = BIT(1);
+	KUNIT_EXPECT_NE(test, cd321x_test_restart(t), 0);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, 0);
+	KUNIT_EXPECT_FALSE(test, t->cd.macos_detached);
+}
+
+/*
+ * SSPS 0x00 fails twice: the controller stays detached; the port remembers it, and that the
+ * attach failed, so the setup that restores the controller also sends its USBw.
+ */
+static void cd321x_restart_attach_fails_twice_test(struct kunit *test)
+{
+	struct cd321x_test *t = cd321x_test_port(test);
+
+	t->ctrl.ssps_count = 0;
+	t->ctrl.ssps_fail_mask = BIT(1) | BIT(2);
+	KUNIT_EXPECT_NE(test, cd321x_test_restart(t), 0);
+	KUNIT_EXPECT_EQ(test, t->ctrl.power_state, 0x02);
+	KUNIT_EXPECT_TRUE(test, t->cd.macos_detached);
+	KUNIT_EXPECT_TRUE(test, t->cd.macos_attach_failed);
+}
+
 static struct kunit_case cd321x_irq_cases[] = {
+	KUNIT_CASE(cd321x_restart_detach_fails_test),
+	KUNIT_CASE(cd321x_restart_attach_fails_once_test),
+	KUNIT_CASE(cd321x_restart_attach_fails_twice_test),
 	KUNIT_CASE(cd321x_irq_acknowledges_events_test),
 	KUNIT_CASE(cd321x_failed_event_read_recovers_test),
 	KUNIT_CASE(cd321x_failed_status_read_recovers_test),
